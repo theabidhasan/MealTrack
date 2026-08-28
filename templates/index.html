@@ -1,0 +1,177 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>MealTrack — Household Ledger</title>
+<link rel="stylesheet" href="{{ url_for('static', filename='css/style.css') }}">
+</head>
+<body>
+
+<!-- ===================== PIN GATE ===================== -->
+<div class="gate" id="gate">
+  <div class="gate-card">
+    <p class="gate-eyebrow">Restricted · Zero-Trust Entry</p>
+    <h1 class="gate-title">MealTrack</h1>
+    <p class="gate-sub">Enter the 6-digit household PIN to open the ledger. Every attempt is logged.</p>
+
+    <div class="pin-dots" id="pinDots">
+      <span class="pin-dot"></span><span class="pin-dot"></span><span class="pin-dot"></span>
+      <span class="pin-dot"></span><span class="pin-dot"></span><span class="pin-dot"></span>
+    </div>
+    <input type="text" inputmode="numeric" class="pin-input" id="pinInput" maxlength="6" autocomplete="off">
+
+    <p class="gate-error" id="gateError"></p>
+
+    <div class="keypad" id="keypad">
+      <button data-key="1">1</button><button data-key="2">2</button><button data-key="3">3</button>
+      <button data-key="4">4</button><button data-key="5">5</button><button data-key="6">6</button>
+      <button data-key="7">7</button><button data-key="8">8</button><button data-key="9">9</button>
+      <button class="key-clear" data-action="clear">CLR</button>
+      <button data-key="0">0</button>
+      <button class="key-back" data-action="back">⌫</button>
+    </div>
+
+    <div class="gate-footer">
+      <a href="/admin">Admin console →</a>
+    </div>
+  </div>
+</div>
+
+<!-- ===================== APP SHELL ===================== -->
+<div class="app" id="app">
+  <div class="topbar">
+    <div class="brand">
+      <span class="brand-mark">MealTrack</span>
+      <span class="brand-tag">Household Ledger</span>
+    </div>
+    <div class="session-chip">
+      <span class="session-timer" id="sessionTimer">20:00</span>
+      <button class="btn-ghost" id="logoutBtn">Lock</button>
+    </div>
+  </div>
+
+  <div class="tabs">
+    <div class="tab active" data-view="meals">Meal Points</div>
+    <div class="tab" data-view="expenses">Expenses</div>
+  </div>
+
+  <!-- MEALS VIEW -->
+  <div class="view active" id="view-meals">
+    <div class="panel">
+      <div class="panel-head">
+        <h2 class="panel-title">Log a meal</h2>
+        <span class="panel-note">Date is stamped automatically</span>
+      </div>
+      <form class="entry-form" id="mealForm">
+        <div class="field">
+          <label for="mealName">Person</label>
+          <input type="text" id="mealName" placeholder="e.g. Rafi" required>
+        </div>
+        <div class="field">
+          <label>Points</label>
+          <div class="point-select" id="pointSelect">
+            <button type="button" class="point-btn" data-points="1">1</button>
+            <button type="button" class="point-btn" data-points="2">2</button>
+            <button type="button" class="point-btn" data-points="3">3</button>
+            <button type="button" class="point-btn" data-points="4">4</button>
+          </div>
+        </div>
+        <button type="submit" class="btn-primary">Add entry</button>
+        <p class="form-msg" id="mealMsg"></p>
+      </form>
+
+      <div style="overflow-x:auto;">
+        <table class="ledger-table">
+          <thead>
+            <tr><th>Date</th><th>Person</th><th>Points</th><th></th></tr>
+          </thead>
+          <tbody id="mealRows">
+            <tr><td colspan="4" class="empty-state">Loading…</td></tr>
+          </tbody>
+        </table>
+      </div>
+      <div class="totals-strip" id="mealTotals"></div>
+    </div>
+  </div>
+
+  <!-- EXPENSES VIEW -->
+  <div class="view" id="view-expenses">
+    <div class="panel">
+      <div class="panel-head">
+        <h2 class="panel-title">Log an expense</h2>
+        <span class="panel-note">Date is stamped automatically</span>
+      </div>
+      <form class="entry-form expense-form" id="expenseForm">
+        <div class="field">
+          <label for="expItem">Item</label>
+          <input type="text" id="expItem" placeholder="e.g. Rice 5kg" required>
+        </div>
+        <div class="field">
+          <label for="expAmount">Amount</label>
+          <input type="number" id="expAmount" step="0.01" min="0" placeholder="0.00" required>
+        </div>
+        <div class="field">
+          <label for="expBuyer">Bought by</label>
+          <input type="text" id="expBuyer" placeholder="e.g. Rafi" required>
+        </div>
+        <button type="submit" class="btn-primary">Add entry</button>
+        <p class="form-msg" id="expenseMsg"></p>
+      </form>
+
+      <div style="overflow-x:auto;">
+        <table class="ledger-table">
+          <thead>
+            <tr><th>Date</th><th>Item</th><th>Amount</th><th>Buyer</th><th></th></tr>
+          </thead>
+          <tbody id="expenseRows">
+            <tr><td colspan="5" class="empty-state">Loading…</td></tr>
+          </tbody>
+        </table>
+      </div>
+      <div class="totals-strip" id="expenseTotals"></div>
+    </div>
+  </div>
+</div>
+
+<!-- Step-up PIN modal -->
+<div class="modal-backdrop" id="stepUpModal">
+  <div class="modal">
+    <h3 class="modal-title">Confirm it's you</h3>
+    <p class="modal-sub">Adding, editing, or deleting an entry needs a fresh PIN check. Enter the household PIN again.</p>
+    <div class="pin-dots" id="stepUpDots">
+      <span class="pin-dot"></span><span class="pin-dot"></span><span class="pin-dot"></span>
+      <span class="pin-dot"></span><span class="pin-dot"></span><span class="pin-dot"></span>
+    </div>
+    <p class="gate-error" id="stepUpError"></p>
+    <div class="keypad" id="stepUpKeypad">
+      <button data-key="1">1</button><button data-key="2">2</button><button data-key="3">3</button>
+      <button data-key="4">4</button><button data-key="5">5</button><button data-key="6">6</button>
+      <button data-key="7">7</button><button data-key="8">8</button><button data-key="9">9</button>
+      <button class="key-clear" data-action="clear">CLR</button>
+      <button data-key="0">0</button>
+      <button class="key-back" data-action="back">⌫</button>
+    </div>
+    <div class="modal-actions">
+      <button class="btn-secondary" id="stepUpCancel">Cancel</button>
+    </div>
+  </div>
+</div>
+
+<!-- Edit modal -->
+<div class="modal-backdrop" id="editModal">
+  <div class="modal">
+    <h3 class="modal-title" id="editModalTitle">Edit entry</h3>
+    <div id="editModalBody"></div>
+    <div class="modal-actions">
+      <button class="btn-secondary" id="editCancel">Cancel</button>
+      <button class="btn-primary" id="editSave">Save changes</button>
+    </div>
+  </div>
+</div>
+
+<div class="toast" id="toast"></div>
+
+<script src="{{ url_for('static', filename='js/app.js') }}"></script>
+</body>
+</html>
