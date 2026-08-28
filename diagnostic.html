@@ -1,0 +1,152 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<title>MealTrack — Connection Diagnostic</title>
+<style>
+  body { font-family: -apple-system, sans-serif; max-width: 700px; margin: 40px auto; padding: 0 20px; background: #14231f; color: #f6f3ea; }
+  h1 { font-size: 20px; }
+  .row { margin-bottom: 14px; padding: 12px; border-radius: 6px; background: #1c322c; }
+  .row.ok { border-left: 4px solid #4c7a4f; }
+  .row.fail { border-left: 4px solid #a4432c; }
+  .row.pending { border-left: 4px solid #b8863c; }
+  label { display:block; margin-bottom:6px; font-size:13px; color:#d9a552; }
+  input { padding: 8px; width: 200px; font-size:14px; border-radius:4px; border:none; }
+  button { padding: 10px 18px; font-size:14px; border-radius:4px; border:none; background:#a4432c; color:#fff; cursor:pointer; margin-top:10px; }
+  pre { background: #0d1613; padding: 10px; border-radius: 4px; overflow-x: auto; font-size: 12px; white-space: pre-wrap; word-break: break-all; }
+  .status { font-weight: bold; }
+</style>
+</head>
+<body>
+<h1>MealTrack Diagnostic</h1>
+<p>This talks directly to your running server and shows exactly what happens at each step — no guessing. Open this file in the same browser you're using for MealTrack, on the same machine.</p>
+
+<div class="row">
+  <label>Server URL (change if not localhost:5000)</label>
+  <input id="baseUrl" value="http://127.0.0.1:5000">
+  <label style="margin-top:10px;">Household PIN</label>
+  <input id="pin" placeholder="6 digits">
+  <br>
+  <button onclick="runDiagnostic()">Run full diagnostic</button>
+</div>
+
+<div id="results"></div>
+
+<script>
+async function runDiagnostic() {
+  const base = document.getElementById('baseUrl').value.replace(/\/$/, '');
+  const pin = document.getElementById('pin').value.trim();
+  const results = document.getElementById('results');
+  results.innerHTML = '';
+
+  function addRow(label) {
+    const div = document.createElement('div');
+    div.className = 'row pending';
+    div.innerHTML = `<div class="status">⏳ ${label}</div><pre></pre>`;
+    results.appendChild(div);
+    return div;
+  }
+  function pass(div, detail) { div.className = 'row ok'; div.querySelector('.status').textContent = '✅ ' + div.querySelector('.status').textContent.slice(2); if (detail) div.querySelector('pre').textContent = detail; }
+  function fail(div, detail) { div.className = 'row fail'; div.querySelector('.status').textContent = '❌ ' + div.querySelector('.status').textContent.slice(2); if (detail) div.querySelector('pre').textContent = detail; }
+
+  // Step 1: reachability
+  let r1 = addRow('Step 1: Can reach server root (/)');
+  try {
+    const res = await fetch(base + '/', { mode: 'cors' }).catch(() => fetch(base + '/'));
+    if (res.ok) pass(r1, `HTTP ${res.status} — server reachable.`);
+    else fail(r1, `HTTP ${res.status} — server responded but with an error.`);
+  } catch (e) {
+    fail(r1, `Could NOT reach ${base} at all.\n\nError: ${e.message}\n\nThis usually means:\n- The server isn't running\n- Wrong URL/port above\n- You're opening this diagnostic file directly from disk (file://) and the browser is blocking cross-origin requests — try serving this file too, or just open http://127.0.0.1:5000 directly and check the Network tab instead.`);
+    return;
+  }
+
+  if (!pin || pin.length !== 6) {
+    let r = addRow('PIN check');
+    fail(r, 'Enter your 6-digit household PIN above and click the button again.');
+    return;
+  }
+
+  // Step 2: login
+  let r2 = addRow('Step 2: PIN login (/api/auth/login)');
+  let token = null;
+  try {
+    const res = await fetch(base + '/api/auth/login', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ pin }),
+    });
+    const data = await res.json();
+    if (data.ok) {
+      token = data.token;
+      pass(r2, `Login succeeded. Session expires in ${data.expires_in_min} min.\nToken: ${token.slice(0,12)}...`);
+    } else {
+      fail(r2, `Login rejected: ${JSON.stringify(data)}\n\nDouble-check the PIN matches MEALTRACK_PIN in your .env file exactly.`);
+      return;
+    }
+  } catch (e) {
+    fail(r2, `Request threw an error: ${e.message}`);
+    return;
+  }
+
+  // Step 3: step-up
+  let r3 = addRow('Step 3: Step-up re-verification (/api/auth/step-up)');
+  try {
+    const res = await fetch(base + '/api/auth/step-up', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'X-Session-Token': token },
+      body: JSON.stringify({ pin }),
+    });
+    const data = await res.json();
+    if (data.ok) {
+      pass(r3, `Step-up succeeded. Valid for ${data.valid_for_min} min.`);
+    } else {
+      fail(r3, `Step-up rejected: ${JSON.stringify(data)}\n\nHTTP status: ${res.status}\n\nIf reason is "device_mismatch": your browser sent different headers between the login request and this one. If reason is "expired": the two requests took too long.`);
+      return;
+    }
+  } catch (e) {
+    fail(r3, `Request threw an error: ${e.message}`);
+    return;
+  }
+
+  // Step 4: add a test meal
+  let r4 = addRow('Step 4: Add a TEST meal entry (/api/meals POST)');
+  try {
+    const res = await fetch(base + '/api/meals', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'X-Session-Token': token },
+      body: JSON.stringify({ person_name: '__diagnostic_test__', points: 1, actor_name: 'diagnostic' }),
+    });
+    const data = await res.json();
+    if (data.ok) {
+      pass(r4, `Meal saved successfully!\n${JSON.stringify(data.meal, null, 2)}`);
+    } else {
+      fail(r4, `Save rejected: HTTP ${res.status}\n${JSON.stringify(data)}`);
+      return;
+    }
+  } catch (e) {
+    fail(r4, `Request threw an error: ${e.message}`);
+    return;
+  }
+
+  // Step 5: read it back
+  let r5 = addRow('Step 5: Read meals list back (/api/meals GET)');
+  try {
+    const res = await fetch(base + '/api/meals', { headers: { 'X-Session-Token': token } });
+    const data = await res.json();
+    const found = data.meals && data.meals.find(m => m.person_name === '__diagnostic_test__');
+    if (found) {
+      pass(r5, `Confirmed: the test entry is in the database and comes back from GET /api/meals.\n\nIf your real entries aren't showing but this diagnostic entry IS showing, the problem is specifically in how the main app page renders the list (check browser console for JS errors on that page) — not the server or database.`);
+    } else {
+      fail(r5, `Entry was saved (Step 4 succeeded) but does NOT come back in the list. This points to a database/query issue.\nFull response: ${JSON.stringify(data)}`);
+    }
+  } catch (e) {
+    fail(r5, `Request threw an error: ${e.message}`);
+  }
+
+  const summary = document.createElement('p');
+  summary.innerHTML = '<strong>Diagnostic complete.</strong> If all 5 steps are green, the server and API are working correctly — the issue is in the browser session on your actual MealTrack tab. Try: hard refresh (Ctrl+Shift+R), clear this site\'s data in browser settings, or open the browser console (F12) on the real app and share any red error text.';
+  results.appendChild(summary);
+}
+</script>
+</body>
+</html>
