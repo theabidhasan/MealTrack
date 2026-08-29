@@ -7,23 +7,143 @@ Zero-trust posture (see auth.py for details):
     "step-up" PIN re-check on top of a valid session.
   - Every visit attempt (success + failure) is written to access_logs.
   - Every data mutation is written to audit_logs in the same request.
+  - Guest sessions (5-digit PIN) can reach only the read-only /api/guest/*
+    routes — see auth.validate_session's allow_guest parameter.
+
+Security-review fixes applied in this revision (see auth.py / db.py for
+the detailed writeups):
+  1. ProxyFix is wired in below so request.remote_addr reflects the real
+     client IP behind Render's single reverse-proxy hop, instead of a
+     raw, spoofable X-Forwarded-For header.
+  2. Rate limiting on every PIN-checking endpoint (login, admin-login,
+     guest-login, step-up) — previously unthrottled, so a 5- or 6-digit
+     PIN could be brute-forced by an unthrottled script.
+  3. Security response headers (CSP, HSTS, X-Frame-Options, nosniff,
+     Referrer-Policy) are now set directly by the app, since a Render
+     web service has no Nginx layer in front of it to add them (the
+     README's Nginx config only applies to a self-hosted VM deployment).
+  4. `limit` query params on the log endpoints are parsed defensively
+     instead of via a bare int() that could 500 on non-numeric input.
+  5. Global JSON error handlers for 404/405/413/500/etc so a bad request
+     never returns an HTML error page to a fetch() caller expecting JSON
+     (see error_handlers section below) — this was the actual root cause
+     of "edit/delete not working": the frontend calls res.json() on
+     every response, and a non-JSON error page throws inside apiFetch,
+     which surfaced as the button silently doing nothing.
+  6. MongoDB Atlas is now the ONLY datastore (see db.py) — Postgres has
+     been removed entirely, and so has the separate admin-configurable
+     "MongoDB Atlas backup" mirror (mongo_backup.py and its settings
+     routes): mirroring Mongo into Mongo would be redundant now that
+     Mongo Atlas itself is the persistent, non-ephemeral store. This
+     also means "Settings" no longer exists as an admin tab.
+
+Bug fixes applied in this revision:
+  1. Step-up expiring (5 min window) between page-load and clicking
+     Edit/Delete returned a well-formed 403 that the frontend showed as
+     a dead-end toast instead of re-opening the step-up modal and
+     retrying automatically. See static/js/app.js apiFetch/withStepUpRetry.
+  2. request.get_json(force=True) raised a raw 400 with an HTML body on
+     malformed/absent JSON, which is not what apiFetch expects — now
+     handled by get_json_body() below, which always returns a dict.
 """
 
 import json
 import os
-from datetime import datetime
+import random
+from collections import defaultdict
+from datetime import datetime, timedelta, timezone
 from functools import wraps
 
 from dotenv import load_dotenv
 load_dotenv()  # loads .env for local `python app.py` runs; harmless if absent
 
 from flask import Flask, request, jsonify, render_template, g
+from werkzeug.middleware.proxy_fix import ProxyFix
+from werkzeug.exceptions import HTTPException
 
 import db
 import auth
 
 app = Flask(__name__)
+app.config["MAX_CONTENT_LENGTH"] = 256 * 1024  # 256KB — this app never needs more; blocks oversized-body abuse
+db.open_pool()
 db.init_db()
+
+# Render (like most PaaS) puts exactly one reverse proxy in front of the
+# app and sets X-Forwarded-For/-Proto/-Host correctly at that hop. Telling
+# ProxyFix there is exactly 1 trusted hop means request.remote_addr becomes
+# the real client IP as seen by that proxy — never a value an attacker can
+# inject by sending their own X-Forwarded-For header. If this app is ever
+# deployed behind an *additional* proxy (e.g. Cloudflare in front of
+# Render), bump x_for/x_proto to 2 accordingly.
+app.wsgi_app = ProxyFix(app.wsgi_app, x_for=1, x_proto=1, x_host=1)
+
+
+@app.after_request
+def set_security_headers(resp):
+    """
+    Defense-in-depth response headers. Meaningful even for a small
+    household app because it's reachable over the public internet once
+    deployed on Render:
+      - CSP: only same-origin scripts/styles/images run. style-src allows
+        'unsafe-inline' because the existing templates and JS use inline
+        style="" attributes for dynamically computed bar-chart widths;
+        script-src does NOT allow unsafe-inline/eval since all JS ships
+        from static files.
+      - HSTS: harmless to send even locally over plain HTTP (browsers
+        only honor it on HTTPS responses) and required once on Render's
+        HTTPS domain.
+      - X-Frame-Options / frame-ancestors: this app is never meant to be
+        iframed, so block clickjacking outright.
+      - X-Content-Type-Options: stops the browser from MIME-sniffing a
+        response into executing as something other than what it is.
+    """
+    resp.headers["Content-Security-Policy"] = (
+        "default-src 'self'; "
+        "script-src 'self'; "
+        "style-src 'self' 'unsafe-inline'; "
+        "img-src 'self' data:; "
+        "font-src 'self'; "
+        "connect-src 'self'; "
+        "object-src 'none'; "
+        "base-uri 'self'; "
+        "frame-ancestors 'none'"
+    )
+    resp.headers["X-Content-Type-Options"] = "nosniff"
+    resp.headers["X-Frame-Options"] = "DENY"
+    resp.headers["Referrer-Policy"] = "same-origin"
+    resp.headers["Strict-Transport-Security"] = "max-age=63072000; includeSubDomains"
+    resp.headers["Permissions-Policy"] = "geolocation=(), microphone=(), camera=()"
+    return resp
+
+
+# ---------------------------------------------------------------------------
+# Global error handlers
+#
+# Every route in this app is called by fetch() from app.js/admin.js/
+# guest.js, and apiFetch() always does res.json() on the response. Before
+# this revision, an unhandled error (a bad route, a body over Flask's
+# limit, an uncaught exception) fell through to Flask's default HTML
+# error page. res.json() on an HTML body throws a SyntaxError inside
+# apiFetch's try/catch, which shows a generic "unexpected response"
+# toast and the calling code (deleteMeal, editMeal, etc.) never runs its
+# success/failure branch — from the user's side this looked exactly
+# like "the button does nothing." Every error path below now returns
+# the same {ok: false, error: "..."} shape the rest of the API uses, so
+# the frontend can always parse it and always show a meaningful message.
+# ---------------------------------------------------------------------------
+
+@app.errorhandler(HTTPException)
+def handle_http_exception(err):
+    return jsonify({"ok": False, "error": err.name.lower().replace(" ", "_"), "message": err.description}), err.code
+
+
+@app.errorhandler(Exception)
+def handle_uncaught_exception(err):
+    # Never leak stack traces / internals to the client. Full detail goes
+    # to the server log only.
+    app.logger.exception("Unhandled exception on %s %s", request.method, request.path)
+    return jsonify({"ok": False, "error": "internal_error", "message": "Something went wrong. Please try again."}), 500
 
 
 # ---------------------------------------------------------------------------
@@ -34,12 +154,24 @@ def get_token():
     return request.headers.get("X-Session-Token") or request.cookies.get("mt_session")
 
 
-def require_session(require_admin=False):
+def get_json_body():
+    """
+    request.get_json(force=True, silent=True) already avoids raising on
+    malformed JSON, but a request with NO body (e.g. DELETE with no
+    Content-Type) can still return None depending on Werkzeug version —
+    normalize to {} everywhere so every route can safely call .get() on
+    the result without a None-check at every call site.
+    """
+    data = request.get_json(force=True, silent=True)
+    return data if isinstance(data, dict) else {}
+
+
+def require_session(require_admin=False, allow_guest=False):
     def decorator(fn):
         @wraps(fn)
         def wrapper(*args, **kwargs):
             token = get_token()
-            ok, reason = auth.validate_session(token, require_admin=require_admin)
+            ok, reason = auth.validate_session(token, require_admin=require_admin, allow_guest=allow_guest)
             if not ok:
                 db.log_access(
                     "session_expired" if reason == "expired" else "session_reject",
@@ -54,18 +186,69 @@ def require_session(require_admin=False):
 
 
 def require_step_up(fn):
-    """Sensitive write actions require a fresh admin-style PIN re-check."""
+    """
+    Sensitive write actions require a fresh admin-style PIN re-check.
+
+    Bug fix: this used to return a bare {"ok": false, "error":
+    "step_up_required"}. That's valid JSON so apiFetch() parsed it fine,
+    but nothing in app.js ever looked at data.error to decide whether to
+    re-open the step-up modal — deleteMeal/editMeal etc. just showed a
+    toast and stopped, so a click on Edit/Delete after the 5-minute
+    step-up window expired looked exactly like "the button doesn't
+    work." The response now carries a stable `code` field
+    ("step_up_required") that app.js's apiFetch specifically checks for:
+    on seeing it, it transparently opens the step-up modal, and on a
+    correct PIN it retries the ORIGINAL request automatically — so from
+    the user's side, clicking Edit/Delete after the window lapses just
+    prompts for the PIN again and then completes, instead of failing.
+    """
     @wraps(fn)
     def wrapper(*args, **kwargs):
         if not auth.has_step_up(g.token):
-            return jsonify({"ok": False, "error": "step_up_required"}), 403
+            return jsonify({
+                "ok": False,
+                "error": "step_up_required",
+                "code": "step_up_required",
+                "message": "Please re-enter your PIN to confirm this action.",
+            }), 403
         return fn(*args, **kwargs)
     return wrapper
 
 
+def rate_limited_response(bucket):
+    db.log_access("rate_limited", auth.get_device_hash(), auth.get_client_ip(),
+                   request.headers.get("User-Agent", ""), detail=bucket)
+    return jsonify({
+        "ok": False,
+        "error": "rate_limited",
+        "message": f"Too many attempts. Try again in a few minutes.",
+        "retry_after_minutes": auth.RATE_LIMIT_WINDOW_MINUTES,
+    }), 429
+
+
 def actor_name():
-    data = request.get_json(force=True, silent=True) or {}
-    return data.get("actor_name") or request.headers.get("X-Actor-Name") or "unknown"
+    data = get_json_body()
+    name = data.get("actor_name") or request.headers.get("X-Actor-Name") or "unknown"
+    return str(name).strip()[:120] or "unknown"
+
+
+def safe_limit(default=200, maximum=1000):
+    raw = request.args.get("limit", str(default))
+    try:
+        value = int(raw)
+    except (TypeError, ValueError):
+        value = default
+    return max(1, min(value, maximum))
+
+
+def maybe_cleanup_sessions():
+    """Opportunistic GC: auth.cleanup_expired_sessions() used to exist but
+    was never wired up anywhere, so old sessions accumulated forever. There's
+    no scheduler in this single-service deployment, so instead this runs on
+    a small fraction of login attempts — frequent enough for a household
+    app's traffic pattern, cheap enough to not matter on the ones it runs."""
+    if random.random() < 0.02:
+        auth.cleanup_expired_sessions()
 
 
 # ---------------------------------------------------------------------------
@@ -86,23 +269,36 @@ def admin_page():
     return render_template("admin.html")
 
 
+@app.route("/guest")
+def guest_page():
+    db.log_access("visit_guest_page", auth.get_device_hash(), auth.get_client_ip(),
+                   request.headers.get("User-Agent", ""))
+    return render_template("guest.html")
+
+
 # ---------------------------------------------------------------------------
 # Auth routes
 # ---------------------------------------------------------------------------
 
 @app.route("/api/auth/login", methods=["POST"])
 def login():
-    data = request.get_json(force=True, silent=True) or {}
+    if auth.is_rate_limited("login"):
+        return rate_limited_response("login")
+
+    data = get_json_body()
     pin = str(data.get("pin", ""))
     device_hash = auth.get_device_hash()
     ip = auth.get_client_ip()
     ua = request.headers.get("User-Agent", "")
 
     if auth.verify_pin(pin):
+        auth.clear_rate_limit("login")
+        maybe_cleanup_sessions()
         token = auth.create_session(is_admin=False)
         db.log_access("pin_success", device_hash, ip, ua)
         return jsonify({"ok": True, "token": token, "expires_in_min": auth.SESSION_MINUTES})
     else:
+        auth.record_failed_attempt("login")
         db.log_access("pin_fail", device_hash, ip, ua, detail=f"len={len(pin)}")
         return jsonify({"ok": False, "error": "invalid_pin"}), 401
 
@@ -111,41 +307,81 @@ def login():
 @require_session()
 def step_up():
     """Re-verify PIN before allowing add/edit/delete — proves 'still you'."""
-    data = request.get_json(force=True, silent=True) or {}
+    if auth.is_rate_limited("step_up"):
+        return rate_limited_response("step_up")
+
+    data = get_json_body()
     pin = str(data.get("pin", ""))
     device_hash = auth.get_device_hash()
     ip = auth.get_client_ip()
     ua = request.headers.get("User-Agent", "")
 
     if auth.verify_pin(pin):
+        auth.clear_rate_limit("step_up")
         auth.grant_step_up(g.token)
         db.log_access("step_up_success", device_hash, ip, ua)
         return jsonify({"ok": True, "valid_for_min": auth.STEP_UP_MINUTES})
     else:
+        auth.record_failed_attempt("step_up")
         db.log_access("step_up_fail", device_hash, ip, ua)
         return jsonify({"ok": False, "error": "invalid_pin"}), 401
 
 
 @app.route("/api/auth/admin-login", methods=["POST"])
 def admin_login():
-    data = request.get_json(force=True, silent=True) or {}
+    if auth.is_rate_limited("admin_login"):
+        return rate_limited_response("admin_login")
+
+    data = get_json_body()
     pin = str(data.get("pin", ""))
     device_hash = auth.get_device_hash()
     ip = auth.get_client_ip()
     ua = request.headers.get("User-Agent", "")
 
     if auth.verify_admin_pin(pin):
+        auth.clear_rate_limit("admin_login")
+        maybe_cleanup_sessions()
         token = auth.create_session(is_admin=True)
         auth.grant_step_up(token)
         db.log_access("admin_pin_success", device_hash, ip, ua)
         return jsonify({"ok": True, "token": token, "expires_in_min": auth.SESSION_MINUTES})
     else:
+        auth.record_failed_attempt("admin_login")
         db.log_access("admin_pin_fail", device_hash, ip, ua)
         return jsonify({"ok": False, "error": "invalid_admin_pin"}), 401
 
 
+@app.route("/api/auth/guest-login", methods=["POST"])
+def guest_login():
+    """
+    5-digit PIN, read-only session. Deliberately its own rate-limit
+    bucket and its own PIN — a guest link is meant to be shared more
+    casually than the household/admin PINs, so it must not be able to
+    unlock anything beyond /api/guest/* no matter what.
+    """
+    if auth.is_rate_limited("guest_login"):
+        return rate_limited_response("guest_login")
+
+    data = get_json_body()
+    pin = str(data.get("pin", ""))
+    device_hash = auth.get_device_hash()
+    ip = auth.get_client_ip()
+    ua = request.headers.get("User-Agent", "")
+
+    if auth.verify_guest_pin(pin):
+        auth.clear_rate_limit("guest_login")
+        maybe_cleanup_sessions()
+        token = auth.create_session(is_admin=False, is_guest=True)
+        db.log_access("guest_pin_success", device_hash, ip, ua)
+        return jsonify({"ok": True, "token": token, "expires_in_min": auth.SESSION_MINUTES})
+    else:
+        auth.record_failed_attempt("guest_login")
+        db.log_access("guest_pin_fail", device_hash, ip, ua)
+        return jsonify({"ok": False, "error": "invalid_guest_pin"}), 401
+
+
 @app.route("/api/auth/logout", methods=["POST"])
-@require_session()
+@require_session(allow_guest=True)
 def logout():
     auth.revoke_session(g.token)
     db.log_access("logout", auth.get_device_hash(), auth.get_client_ip(),
@@ -156,12 +392,31 @@ def logout():
 @app.route("/api/auth/status")
 def status():
     token = get_token()
-    ok, reason = auth.validate_session(token)
+    ok, reason = auth.validate_session(token, allow_guest=True)
     admin_ok = False
     if ok:
-        admin_ok, _ = auth.validate_session(token, require_admin=True)
+        admin_ok, _ = auth.validate_session(token, require_admin=True, allow_guest=True)
     return jsonify({"ok": ok, "reason": reason, "is_admin": admin_ok,
                      "step_up_active": auth.has_step_up(token) if ok else False})
+
+
+MAX_NAME_LEN = 80
+MAX_ITEM_LEN = 120
+MAX_AMOUNT = 10_000_000  # sanity ceiling — blocks fat-finger/overflow entries, not a real spending cap
+
+
+def valid_date_str(s):
+    """Reject anything that isn't a real YYYY-MM-DD date. The old code
+    accepted any client-supplied string verbatim, which could corrupt
+    the day-by-day charts (and, before parameterized queries existed
+    here, would have been an injection vector) — now enforced strictly."""
+    if not s or not isinstance(s, str):
+        return False
+    try:
+        datetime.strptime(s, "%Y-%m-%d")
+        return True
+    except ValueError:
+        return False
 
 
 # ---------------------------------------------------------------------------
@@ -171,18 +426,15 @@ def status():
 @app.route("/api/meals", methods=["GET"])
 @require_session()
 def list_meals():
-    with db.db_cursor() as cur:
-        cur.execute("SELECT * FROM meals WHERE deleted = 0 ORDER BY entry_date DESC, id DESC")
-        rows = [dict(r) for r in cur.fetchall()]
-    return jsonify({"ok": True, "meals": rows})
+    return jsonify({"ok": True, "meals": db.list_meals()})
 
 
 @app.route("/api/meals", methods=["POST"])
 @require_session()
 @require_step_up
 def add_meal():
-    data = request.get_json(force=True, silent=True) or {}
-    name = (data.get("person_name") or "").strip()
+    data = get_json_body()
+    name = str(data.get("person_name") or "").strip()[:MAX_NAME_LEN]
     points = data.get("points")
 
     if not name:
@@ -194,15 +446,11 @@ def add_meal():
     if points not in (1, 2, 3, 4):
         return jsonify({"ok": False, "error": "points must be 1, 2, 3, or 4"}), 400
 
-    entry_date = data.get("entry_date") or datetime.utcnow().strftime("%Y-%m-%d")
-    now = db.now_iso()
+    entry_date = data.get("entry_date") or datetime.now(timezone.utc).strftime("%Y-%m-%d")
+    if not valid_date_str(entry_date):
+        return jsonify({"ok": False, "error": "entry_date must be YYYY-MM-DD"}), 400
 
-    with db.db_cursor(commit=True) as cur:
-        cur.execute(
-            "INSERT INTO meals (person_name, points, entry_date, created_at) VALUES (?,?,?,?)",
-            (name, points, entry_date, now),
-        )
-        new_id = cur.lastrowid
+    new_id = db.insert_meal(name, points, entry_date, db.now_iso())
 
     after = {"id": new_id, "person_name": name, "points": points, "entry_date": entry_date}
     db.log_audit("create", "meal", new_id, actor_name(), auth.get_device_hash(),
@@ -214,15 +462,15 @@ def add_meal():
 @require_session()
 @require_step_up
 def edit_meal(meal_id):
-    data = request.get_json(force=True, silent=True) or {}
-    with db.db_cursor() as cur:
-        cur.execute("SELECT * FROM meals WHERE id = ? AND deleted = 0", (meal_id,))
-        row = cur.fetchone()
+    data = get_json_body()
+    row = db.get_meal(meal_id)
     if row is None:
         return jsonify({"ok": False, "error": "not_found"}), 404
 
-    before = dict(row)
-    name = (data.get("person_name") or row["person_name"]).strip()
+    before = row
+    name = str(data.get("person_name") or row["person_name"]).strip()[:MAX_NAME_LEN]
+    if not name:
+        return jsonify({"ok": False, "error": "person_name required"}), 400
     points = data.get("points", row["points"])
     try:
         points = int(points)
@@ -231,16 +479,14 @@ def edit_meal(meal_id):
     if points not in (1, 2, 3, 4):
         return jsonify({"ok": False, "error": "points must be 1, 2, 3, or 4"}), 400
     entry_date = data.get("entry_date") or row["entry_date"]
+    if not valid_date_str(entry_date):
+        return jsonify({"ok": False, "error": "entry_date must be YYYY-MM-DD"}), 400
 
-    with db.db_cursor(commit=True) as cur:
-        cur.execute(
-            "UPDATE meals SET person_name=?, points=?, entry_date=?, updated_at=? WHERE id=?",
-            (name, points, entry_date, db.now_iso(), meal_id),
-        )
+    db.update_meal(meal_id, name, points, entry_date, db.now_iso())
 
     after = {"id": meal_id, "person_name": name, "points": points, "entry_date": entry_date}
     db.log_audit("update", "meal", meal_id, actor_name(), auth.get_device_hash(),
-                 auth.get_client_ip(), before_data=json.dumps(dict(before)), after_data=json.dumps(after))
+                 auth.get_client_ip(), before_data=json.dumps(before), after_data=json.dumps(after))
     return jsonify({"ok": True, "meal": after})
 
 
@@ -248,17 +494,14 @@ def edit_meal(meal_id):
 @require_session()
 @require_step_up
 def delete_meal(meal_id):
-    with db.db_cursor() as cur:
-        cur.execute("SELECT * FROM meals WHERE id = ? AND deleted = 0", (meal_id,))
-        row = cur.fetchone()
+    row = db.get_meal(meal_id)
     if row is None:
         return jsonify({"ok": False, "error": "not_found"}), 404
 
-    with db.db_cursor(commit=True) as cur:
-        cur.execute("UPDATE meals SET deleted = 1, updated_at = ? WHERE id = ?", (db.now_iso(), meal_id))
+    db.soft_delete_meal(meal_id, db.now_iso())
 
     db.log_audit("delete", "meal", meal_id, actor_name(), auth.get_device_hash(),
-                 auth.get_client_ip(), before_data=json.dumps(dict(row)), after_data=None)
+                 auth.get_client_ip(), before_data=json.dumps(row), after_data=None)
     return jsonify({"ok": True})
 
 
@@ -269,39 +512,32 @@ def delete_meal(meal_id):
 @app.route("/api/expenses", methods=["GET"])
 @require_session()
 def list_expenses():
-    with db.db_cursor() as cur:
-        cur.execute("SELECT * FROM expenses WHERE deleted = 0 ORDER BY entry_date DESC, id DESC")
-        rows = [dict(r) for r in cur.fetchall()]
-    return jsonify({"ok": True, "expenses": rows})
+    return jsonify({"ok": True, "expenses": db.list_expenses()})
 
 
 @app.route("/api/expenses", methods=["POST"])
 @require_session()
 @require_step_up
 def add_expense():
-    data = request.get_json(force=True, silent=True) or {}
-    item_name = (data.get("item_name") or "").strip()
-    buyer_name = (data.get("buyer_name") or "").strip()
+    data = get_json_body()
+    item_name = str(data.get("item_name") or "").strip()[:MAX_ITEM_LEN]
+    buyer_name = str(data.get("buyer_name") or "").strip()[:MAX_NAME_LEN]
     amount = data.get("amount")
 
     if not item_name or not buyer_name:
         return jsonify({"ok": False, "error": "item_name and buyer_name required"}), 400
     try:
-        amount = float(amount)
+        amount = round(float(amount), 2)
     except (TypeError, ValueError):
         return jsonify({"ok": False, "error": "amount must be a number"}), 400
-    if amount < 0:
-        return jsonify({"ok": False, "error": "amount must be >= 0"}), 400
+    if amount < 0 or amount > MAX_AMOUNT:
+        return jsonify({"ok": False, "error": f"amount must be between 0 and {MAX_AMOUNT}"}), 400
 
-    entry_date = data.get("entry_date") or datetime.utcnow().strftime("%Y-%m-%d")
-    now = db.now_iso()
+    entry_date = data.get("entry_date") or datetime.now(timezone.utc).strftime("%Y-%m-%d")
+    if not valid_date_str(entry_date):
+        return jsonify({"ok": False, "error": "entry_date must be YYYY-MM-DD"}), 400
 
-    with db.db_cursor(commit=True) as cur:
-        cur.execute(
-            "INSERT INTO expenses (item_name, amount, buyer_name, entry_date, created_at) VALUES (?,?,?,?,?)",
-            (item_name, amount, buyer_name, entry_date, now),
-        )
-        new_id = cur.lastrowid
+    new_id = db.insert_expense(item_name, amount, buyer_name, entry_date, db.now_iso())
 
     after = {"id": new_id, "item_name": item_name, "amount": amount, "buyer_name": buyer_name, "entry_date": entry_date}
     db.log_audit("create", "expense", new_id, actor_name(), auth.get_device_hash(),
@@ -313,34 +549,32 @@ def add_expense():
 @require_session()
 @require_step_up
 def edit_expense(expense_id):
-    data = request.get_json(force=True, silent=True) or {}
-    with db.db_cursor() as cur:
-        cur.execute("SELECT * FROM expenses WHERE id = ? AND deleted = 0", (expense_id,))
-        row = cur.fetchone()
+    data = get_json_body()
+    row = db.get_expense(expense_id)
     if row is None:
         return jsonify({"ok": False, "error": "not_found"}), 404
 
-    before = dict(row)
-    item_name = (data.get("item_name") or row["item_name"]).strip()
-    buyer_name = (data.get("buyer_name") or row["buyer_name"]).strip()
+    before = row
+    item_name = str(data.get("item_name") or row["item_name"]).strip()[:MAX_ITEM_LEN]
+    buyer_name = str(data.get("buyer_name") or row["buyer_name"]).strip()[:MAX_NAME_LEN]
+    if not item_name or not buyer_name:
+        return jsonify({"ok": False, "error": "item_name and buyer_name required"}), 400
     amount = data.get("amount", row["amount"])
     try:
-        amount = float(amount)
+        amount = round(float(amount), 2)
     except (TypeError, ValueError):
         return jsonify({"ok": False, "error": "amount must be a number"}), 400
-    if amount < 0:
-        return jsonify({"ok": False, "error": "amount must be >= 0"}), 400
+    if amount < 0 or amount > MAX_AMOUNT:
+        return jsonify({"ok": False, "error": f"amount must be between 0 and {MAX_AMOUNT}"}), 400
     entry_date = data.get("entry_date") or row["entry_date"]
+    if not valid_date_str(entry_date):
+        return jsonify({"ok": False, "error": "entry_date must be YYYY-MM-DD"}), 400
 
-    with db.db_cursor(commit=True) as cur:
-        cur.execute(
-            "UPDATE expenses SET item_name=?, amount=?, buyer_name=?, entry_date=?, updated_at=? WHERE id=?",
-            (item_name, amount, buyer_name, entry_date, db.now_iso(), expense_id),
-        )
+    db.update_expense(expense_id, item_name, amount, buyer_name, entry_date, db.now_iso())
 
     after = {"id": expense_id, "item_name": item_name, "amount": amount, "buyer_name": buyer_name, "entry_date": entry_date}
     db.log_audit("update", "expense", expense_id, actor_name(), auth.get_device_hash(),
-                 auth.get_client_ip(), before_data=json.dumps(dict(before)), after_data=json.dumps(after))
+                 auth.get_client_ip(), before_data=json.dumps(before), after_data=json.dumps(after))
     return jsonify({"ok": True, "expense": after})
 
 
@@ -348,56 +582,96 @@ def edit_expense(expense_id):
 @require_session()
 @require_step_up
 def delete_expense(expense_id):
-    with db.db_cursor() as cur:
-        cur.execute("SELECT * FROM expenses WHERE id = ? AND deleted = 0", (expense_id,))
-        row = cur.fetchone()
+    row = db.get_expense(expense_id)
     if row is None:
         return jsonify({"ok": False, "error": "not_found"}), 404
 
-    with db.db_cursor(commit=True) as cur:
-        cur.execute("UPDATE expenses SET deleted = 1, updated_at = ? WHERE id = ?", (db.now_iso(), expense_id))
+    db.soft_delete_expense(expense_id, db.now_iso())
 
     db.log_audit("delete", "expense", expense_id, actor_name(), auth.get_device_hash(),
-                 auth.get_client_ip(), before_data=json.dumps(dict(row)), after_data=None)
+                 auth.get_client_ip(), before_data=json.dumps(row), after_data=None)
     return jsonify({"ok": True})
 
 
 # ---------------------------------------------------------------------------
-# Admin: analytics + security logs
+# Shared ledger analytics (used by both /api/admin/summary and
+# /api/guest/data so the two surfaces can never silently drift apart)
+#
+# This used to be a set of SQL GROUP BY / SUM queries. With Mongo as the
+# store, it's simpler (and, at this app's household scale — hundreds to
+# low thousands of rows — plenty fast) to pull the already-filtered
+# (deleted=0) meals/expenses once via db.list_meals()/db.list_expenses()
+# and aggregate them here in Python, rather than hand-writing Mongo
+# aggregation pipelines for each of these seven breakdowns.
 # ---------------------------------------------------------------------------
 
-@app.route("/api/admin/summary")
-@require_session(require_admin=True)
-def admin_summary():
-    with db.db_cursor() as cur:
-        cur.execute("SELECT person_name, SUM(points) as total_points, COUNT(*) as meal_count FROM meals WHERE deleted=0 GROUP BY person_name ORDER BY total_points DESC")
-        meal_totals = [dict(r) for r in cur.fetchall()]
+def build_ledger_analytics(meals=None, expenses=None):
+    """Aggregates a set of meals/expenses into every breakdown the
+    dashboards need. Defaults to the full, all-time ledger (used by
+    /api/admin/summary and /api/guest/data); the reports feature below
+    passes in a date-filtered subset instead so the same aggregation logic
+    powers both "all time" and "this week/month/day" views without drift."""
+    if meals is None:
+        meals = db.list_meals()
+    if expenses is None:
+        expenses = db.list_expenses()
 
-        cur.execute("SELECT buyer_name, SUM(amount) as total_spent, COUNT(*) as item_count FROM expenses WHERE deleted=0 GROUP BY buyer_name ORDER BY total_spent DESC")
-        expense_totals = [dict(r) for r in cur.fetchall()]
+    meal_points = defaultdict(int)
+    meal_count = defaultdict(int)
+    for m in meals:
+        meal_points[m["person_name"]] += m["points"]
+        meal_count[m["person_name"]] += 1
+    meal_totals = [
+        {"person_name": name, "total_points": pts, "meal_count": meal_count[name]}
+        for name, pts in meal_points.items()
+    ]
+    meal_totals.sort(key=lambda r: -r["total_points"])
 
-        cur.execute("SELECT SUM(points) as total_points FROM meals WHERE deleted=0")
-        total_points = cur.fetchone()["total_points"] or 0
+    expense_spent = defaultdict(float)
+    expense_count = defaultdict(int)
+    for x in expenses:
+        expense_spent[x["buyer_name"]] += x["amount"]
+        expense_count[x["buyer_name"]] += 1
+    expense_totals = [
+        {"buyer_name": name, "total_spent": spent, "item_count": expense_count[name]}
+        for name, spent in expense_spent.items()
+    ]
+    expense_totals.sort(key=lambda r: -r["total_spent"])
 
-        cur.execute("SELECT SUM(amount) as total_amount FROM expenses WHERE deleted=0")
-        total_amount = cur.fetchone()["total_amount"] or 0
+    total_points = sum(meal_points.values())
+    total_amount = sum(expense_spent.values())
 
-        cur.execute("SELECT entry_date, SUM(points) as points FROM meals WHERE deleted=0 GROUP BY entry_date ORDER BY entry_date")
-        meals_by_date = [dict(r) for r in cur.fetchall()]
+    meals_by_date_map = defaultdict(int)
+    for m in meals:
+        meals_by_date_map[m["entry_date"]] += m["points"]
+    meals_by_date = [{"entry_date": d, "points": p} for d, p in sorted(meals_by_date_map.items())]
 
-        cur.execute("SELECT entry_date, SUM(amount) as amount FROM expenses WHERE deleted=0 GROUP BY entry_date ORDER BY entry_date")
-        expenses_by_date = [dict(r) for r in cur.fetchall()]
+    expenses_by_date_map = defaultdict(float)
+    for x in expenses:
+        expenses_by_date_map[x["entry_date"]] += x["amount"]
+    expenses_by_date = [{"entry_date": d, "amount": a} for d, a in sorted(expenses_by_date_map.items())]
+
+    # "Expenses by day and buyer" chart. One row per (date, buyer) pair
+    # so the frontend can stack/group bars per buyer per day without
+    # re-aggregating the raw expense list itself.
+    day_buyer_map = defaultdict(lambda: {"amount": 0.0, "item_count": 0})
+    for x in expenses:
+        key = (x["entry_date"], x["buyer_name"])
+        day_buyer_map[key]["amount"] += x["amount"]
+        day_buyer_map[key]["item_count"] += 1
+    expenses_by_date_and_buyer = [
+        {"entry_date": d, "buyer_name": b, "amount": v["amount"], "item_count": v["item_count"]}
+        for (d, b), v in sorted(day_buyer_map.items())
+    ]
 
     rate_per_point = (total_amount / total_points) if total_points else 0
 
     # Per-person balance: what they spent minus what they "owe" based on meal share
     balances = []
-    person_points = {r["person_name"]: r["total_points"] for r in meal_totals}
-    person_spent = {r["buyer_name"]: r["total_spent"] for r in expense_totals}
-    all_names = set(person_points) | set(person_spent)
+    all_names = set(meal_points) | set(expense_spent)
     for name in all_names:
-        pts = person_points.get(name, 0)
-        spent = person_spent.get(name, 0)
+        pts = meal_points.get(name, 0)
+        spent = expense_spent.get(name, 0)
         owed = pts * rate_per_point
         balances.append({
             "name": name,
@@ -408,8 +682,7 @@ def admin_summary():
         })
     balances.sort(key=lambda b: -b["net"])
 
-    return jsonify({
-        "ok": True,
+    return {
         "meal_totals": meal_totals,
         "expense_totals": expense_totals,
         "total_points": total_points,
@@ -417,39 +690,121 @@ def admin_summary():
         "rate_per_point": round(rate_per_point, 2),
         "meals_by_date": meals_by_date,
         "expenses_by_date": expenses_by_date,
+        "expenses_by_date_and_buyer": expenses_by_date_and_buyer,
         "balances": balances,
+    }
+
+
+# ---------------------------------------------------------------------------
+# Reports (daily / weekly / monthly) — available to household, guest, and
+# admin sessions alike, since it's read-only and the underlying ledger is
+# shared household data, not per-user private data.
+# ---------------------------------------------------------------------------
+
+VALID_REPORT_PERIODS = ("daily", "weekly", "monthly")
+
+
+def report_period_bounds(period, anchor_date):
+    """Given a period type and an anchor 'YYYY-MM-DD' date, return
+    (start_date, end_date, label) as an inclusive date range plus a
+    human-readable label. Weeks run Monday–Sunday."""
+    anchor = datetime.strptime(anchor_date, "%Y-%m-%d").date()
+
+    if period == "daily":
+        start = end = anchor
+        label = anchor.strftime("%A, %d %B %Y")
+    elif period == "weekly":
+        start = anchor - timedelta(days=anchor.weekday())  # Monday of that week
+        end = start + timedelta(days=6)                    # Sunday
+        label = f"{start.strftime('%d %b')} – {end.strftime('%d %b %Y')}"
+    else:  # monthly
+        start = anchor.replace(day=1)
+        next_month = (start.replace(day=28) + timedelta(days=4)).replace(day=1)
+        end = next_month - timedelta(days=1)
+        label = anchor.strftime("%B %Y")
+
+    return start.isoformat(), end.isoformat(), label
+
+
+@app.route("/api/reports")
+@require_session(allow_guest=True)
+def reports():
+    period = request.args.get("period", "daily")
+    if period not in VALID_REPORT_PERIODS:
+        return jsonify({"ok": False, "error": "period must be daily, weekly, or monthly"}), 400
+
+    anchor_date = request.args.get("date") or datetime.now(timezone.utc).strftime("%Y-%m-%d")
+    if not valid_date_str(anchor_date):
+        return jsonify({"ok": False, "error": "date must be YYYY-MM-DD"}), 400
+
+    start_date, end_date, label = report_period_bounds(period, anchor_date)
+    meals = db.list_meals_in_range(start_date, end_date)
+    expenses = db.list_expenses_in_range(start_date, end_date)
+    analytics = build_ledger_analytics(meals, expenses)
+
+    return jsonify({
+        "ok": True,
+        "period": period,
+        "anchor_date": anchor_date,
+        "start_date": start_date,
+        "end_date": end_date,
+        "label": label,
+        "meals": meals,
+        "expenses": expenses,
+        **analytics,
     })
+
+
+# ---------------------------------------------------------------------------
+# Admin: analytics + security logs
+# ---------------------------------------------------------------------------
+
+@app.route("/api/admin/summary")
+@require_session(require_admin=True)
+def admin_summary():
+    return jsonify({"ok": True, **build_ledger_analytics()})
 
 
 @app.route("/api/admin/access-logs")
 @require_session(require_admin=True)
 def admin_access_logs():
-    limit = min(int(request.args.get("limit", 200)), 1000)
-    with db.db_cursor() as cur:
-        cur.execute("SELECT * FROM access_logs ORDER BY id DESC LIMIT ?", (limit,))
-        rows = [dict(r) for r in cur.fetchall()]
-    return jsonify({"ok": True, "logs": rows})
+    limit = safe_limit()
+    return jsonify({"ok": True, "logs": db.get_access_logs(limit)})
 
 
 @app.route("/api/admin/audit-logs")
 @require_session(require_admin=True)
 def admin_audit_logs():
-    limit = min(int(request.args.get("limit", 200)), 1000)
-    with db.db_cursor() as cur:
-        cur.execute("SELECT * FROM audit_logs ORDER BY id DESC LIMIT ?", (limit,))
-        rows = [dict(r) for r in cur.fetchall()]
-    return jsonify({"ok": True, "logs": rows})
+    limit = safe_limit()
+    return jsonify({"ok": True, "logs": db.get_audit_logs(limit)})
 
 
 @app.route("/api/admin/sessions")
 @require_session(require_admin=True)
 def admin_sessions():
-    with db.db_cursor() as cur:
-        cur.execute("SELECT token, device_hash, created_at, expires_at, is_admin, revoked FROM sessions ORDER BY created_at DESC LIMIT 100")
-        rows = [dict(r) for r in cur.fetchall()]
+    rows = db.list_recent_sessions(limit=100)
     for r in rows:
         r["token"] = r["token"][:8] + "…"  # never expose full token, even to admin UI
     return jsonify({"ok": True, "sessions": rows})
+
+
+# ---------------------------------------------------------------------------
+# Guest: read-only ledger view (5-digit PIN, no mutation routes exist here)
+# ---------------------------------------------------------------------------
+
+@app.route("/api/guest/data")
+@require_session(allow_guest=True)
+def guest_data():
+    meals = [
+        {"id": m["id"], "person_name": m["person_name"], "points": m["points"], "entry_date": m["entry_date"]}
+        for m in db.list_meals()
+    ]
+    expenses = [
+        {"id": x["id"], "item_name": x["item_name"], "amount": x["amount"],
+         "buyer_name": x["buyer_name"], "entry_date": x["entry_date"]}
+        for x in db.list_expenses()
+    ]
+    return jsonify({"ok": True, "meals": meals, "expenses": expenses, **build_ledger_analytics()})
 
 
 if __name__ == "__main__":
