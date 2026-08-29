@@ -65,35 +65,52 @@
     }
   }
 
-  function wireKeypad(keypadEl, dotsEl, onComplete) {
+  /*
+   * Bug fix: previously this had a separate keydown listener that filtered
+   * for digit/Backspace keys and then did nothing with them — physical
+   * keyboard PIN entry silently didn't work on the admin console at all
+   * (only mouse clicks on the on-screen keypad did anything). wireKeypad
+   * now owns a single buffer for both input methods, gated by isActive()
+   * so it only responds while the gate is actually showing. See app.js's
+   * wireKeypad for the fuller version of this fix (it also unifies the
+   * step-up modal's keypad, which this file doesn't have).
+   */
+  function wireKeypad(keypadEl, dotsEl, maxLen, onComplete, isActive) {
     let buffer = '';
+    function update() { renderPinDots(buffer, dotsEl); }
+    function push(digit) {
+      if (buffer.length >= maxLen) return;
+      buffer += digit;
+      update();
+      if (buffer.length === maxLen) {
+        const pin = buffer;
+        buffer = '';
+        onComplete(pin);
+      }
+    }
+    function backspace() { buffer = buffer.slice(0, -1); update(); }
+    function clear() { buffer = ''; update(); }
+
     keypadEl.addEventListener('click', (e) => {
       const btn = e.target.closest('button');
       if (!btn) return;
-      if (btn.dataset.key !== undefined) {
-        if (buffer.length < 6) buffer += btn.dataset.key;
-      } else if (btn.dataset.action === 'clear') {
-        buffer = '';
-      } else if (btn.dataset.action === 'back') {
-        buffer = buffer.slice(0, -1);
-      }
-      renderPinDots(buffer, dotsEl);
-      if (buffer.length === 6) {
-        onComplete(buffer);
-        buffer = '';
-      }
+      if (btn.dataset.key !== undefined) push(btn.dataset.key);
+      else if (btn.dataset.action === 'clear') clear();
+      else if (btn.dataset.action === 'back') backspace();
+    });
+
+    document.addEventListener('keydown', (e) => {
+      if (isActive && !isActive()) return;
+      if (/^[0-9]$/.test(e.key)) push(e.key);
+      else if (e.key === 'Backspace') backspace();
+      else if (e.key === 'Escape') clear();
     });
   }
 
-  wireKeypad($('#keypad'), pinDots, (pin) => {
+  wireKeypad($('#keypad'), pinDots, 6, (pin) => {
     gateError.textContent = '';
     submitAdminPin(pin);
-  });
-
-  document.addEventListener('keydown', (e) => {
-    if (gate.style.display === 'none') return;
-    if (!/^[0-9]$/.test(e.key) && e.key !== 'Backspace') return;
-  });
+  }, () => gate.style.display !== 'none');
 
   // ---------------- Session lifecycle ----------------
 
@@ -138,13 +155,69 @@
     returnToGate();
   });
 
-  async function apiFetch(url) {
-    const res = await fetch(url, { headers: { 'X-Session-Token': state.token } });
+  async function rawFetch(url, options = {}) {
+    const headers = Object.assign({ 'X-Session-Token': state.token }, options.headers || {});
+    const res = await fetch(url, Object.assign({}, options, { headers }));
     if (res.status === 401) {
       returnToGate('Session expired or not authorized.');
       throw new Error('unauthorized');
     }
-    return res.json();
+    let data;
+    try {
+      data = await res.json();
+    } catch (e) {
+      showToast(`Server returned an unexpected response (HTTP ${res.status}).`, true);
+      throw e;
+    }
+    return { res, data };
+  }
+
+  /*
+   * Admin write routes (currently just Settings) require the same
+   * step-up re-check as the main ledger's add/edit/delete. admin.html
+   * has no step-up modal of its own — admin-login already grants an
+   * initial step-up (see app.py's admin_login), but it still expires
+   * after auth.STEP_UP_MINUTES. Rather than duplicate the full PIN-pad
+   * modal here, apiFetch prompts with a plain browser prompt() for the
+   * PIN and retries once. This keeps parity with the main app's
+   * "re-verify before sensitive writes" rule without a second modal
+   * implementation to maintain.
+   */
+  async function stepUpAndRetry(url, options) {
+    const pin = window.prompt('Re-enter your admin PIN to confirm this change:');
+    if (!pin) return { ok: false, error: 'step_up_cancelled' };
+    try {
+      const stepRes = await fetch('/api/auth/step-up', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', 'X-Session-Token': state.token },
+        body: JSON.stringify({ pin }),
+      });
+      const stepData = await stepRes.json();
+      if (!stepData.ok) {
+        showToast(stepData.message || 'Incorrect PIN.', true);
+        return { ok: false, error: 'invalid_pin' };
+      }
+    } catch (e) {
+      showToast('Connection error during PIN check.', true);
+      return { ok: false, error: 'request_failed' };
+    }
+    try {
+      const { data } = await rawFetch(url, options);
+      return data;
+    } catch (e) {
+      return { ok: false, error: 'request_failed' };
+    }
+  }
+
+  async function apiFetch(url, options = {}) {
+    const { res, data } = await rawFetch(url, options);
+    if (res.status === 403 && data && data.code === 'step_up_required') {
+      return stepUpAndRetry(url, options);
+    }
+    if (!res.ok && data && data.ok === undefined) {
+      showToast(data.error || `Request failed (HTTP ${res.status}).`, true);
+    }
+    return data;
   }
 
   // ---------------- Tabs ----------------
@@ -155,15 +228,24 @@
       $$('.view').forEach((v) => v.classList.remove('active'));
       tab.classList.add('active');
       $(`#view-${tab.dataset.view}`).classList.add('active');
+      if (tab.dataset.view === 'reports') loadReport();
     });
   });
 
   // ---------------- Data loading ----------------
 
+  // Upgraded for consistency/defense-in-depth with app.js's fix — this
+  // file doesn't currently build any attribute values from user text, so
+  // it wasn't exploitable here, but this keeps all three front-end files
+  // sharing one safe implementation instead of the div/innerHTML trick
+  // (which only escapes &, <, > — not quotes).
   function escapeHtml(str) {
-    const div = document.createElement('div');
-    div.textContent = str == null ? '' : String(str);
-    return div.innerHTML;
+    return String(str == null ? '' : str)
+      .replace(/&/g, '&amp;')
+      .replace(/</g, '&lt;')
+      .replace(/>/g, '&gt;')
+      .replace(/"/g, '&quot;')
+      .replace(/'/g, '&#39;');
   }
 
   async function loadAll() {
@@ -177,6 +259,8 @@
       renderStats(data);
       renderMealChart(data.meal_totals);
       renderExpenseChart(data.expense_totals);
+      renderTrendChart(data.meals_by_date, data.expenses_by_date);
+      renderExpenseDayChart(data.expenses_by_date_and_buyer);
       renderBalances(data.balances);
     } catch (e) {}
   }
@@ -202,8 +286,8 @@
     `;
   }
 
-  function renderMealChart(totals) {
-    const el = $('#mealChart');
+  function renderMealChart(totals, targetSel = '#mealChart') {
+    const el = $(targetSel);
     if (!totals.length) { el.innerHTML = '<p class="empty-state">No meal data yet.</p>'; return; }
     const max = Math.max(...totals.map((t) => t.total_points));
     el.innerHTML = totals.map((t) => `
@@ -215,8 +299,8 @@
     `).join('');
   }
 
-  function renderExpenseChart(totals) {
-    const el = $('#expenseChart');
+  function renderExpenseChart(totals, targetSel = '#expenseChart') {
+    const el = $(targetSel);
     if (!totals.length) { el.innerHTML = '<p class="empty-state">No expense data yet.</p>'; return; }
     const max = Math.max(...totals.map((t) => t.total_spent));
     el.innerHTML = totals.map((t) => `
@@ -228,8 +312,147 @@
     `).join('');
   }
 
-  function renderBalances(balances) {
-    const tbody = $('#balanceRows');
+  // ---------------- Trend chart (inline SVG, no external chart library) ----------------
+
+  function renderTrendChart(mealsByDate, expensesByDate) {
+    const el = $('#trendChart');
+    const dateSet = new Set([...mealsByDate.map(d => d.entry_date), ...expensesByDate.map(d => d.entry_date)]);
+    const dates = Array.from(dateSet).sort();
+    if (dates.length < 2) {
+      el.innerHTML = '<p class="empty-state">Need at least two days of data to chart a trend.</p>';
+      return;
+    }
+    const mealMap = Object.fromEntries(mealsByDate.map(d => [d.entry_date, d.points]));
+    const expMap = Object.fromEntries(expensesByDate.map(d => [d.entry_date, d.amount]));
+    const mealSeries = dates.map(d => mealMap[d] || 0);
+    const expSeries = dates.map(d => expMap[d] || 0);
+
+    const W = 640, H = 200, padL = 34, padR = 12, padT = 14, padB = 24;
+    const plotW = W - padL - padR, plotH = H - padT - padB;
+    const maxMeal = Math.max(...mealSeries, 1);
+    const maxExp = Math.max(...expSeries, 1);
+
+    const x = (i) => padL + (dates.length === 1 ? 0 : (i / (dates.length - 1)) * plotW);
+    const yFor = (max) => (v) => padT + plotH - (v / max) * plotH;
+
+    const buildPath = (series, max) => {
+      const yf = yFor(max);
+      return series.map((v, i) => `${i === 0 ? 'M' : 'L'} ${x(i).toFixed(1)} ${yf(v).toFixed(1)}`).join(' ');
+    };
+    const buildArea = (series, max) => {
+      const yf = yFor(max);
+      const top = series.map((v, i) => `${i === 0 ? 'M' : 'L'} ${x(i).toFixed(1)} ${yf(v).toFixed(1)}`).join(' ');
+      return `${top} L ${x(series.length - 1).toFixed(1)} ${(padT + plotH).toFixed(1)} L ${x(0).toFixed(1)} ${(padT + plotH).toFixed(1)} Z`;
+    };
+
+    const gridLines = [0, 0.5, 1].map(f => {
+      const y = padT + plotH * f;
+      return `<line class="grid-line" x1="${padL}" y1="${y}" x2="${W - padR}" y2="${y}" />`;
+    }).join('');
+
+    const mealDots = mealSeries.map((v, i) => `<circle class="trend-dot meals" stroke="var(--ember)" cx="${x(i).toFixed(1)}" cy="${yFor(maxMeal)(v).toFixed(1)}" r="3"><title>${escapeHtml(dates[i])}: ${v} pts</title></circle>`).join('');
+    const expDots = expSeries.map((v, i) => `<circle class="trend-dot expenses" stroke="var(--rust-bright)" cx="${x(i).toFixed(1)}" cy="${yFor(maxExp)(v).toFixed(1)}" r="3"><title>${escapeHtml(dates[i])}: ${v.toFixed(2)}</title></circle>`).join('');
+
+    const firstLabel = dates[0];
+    const lastLabel = dates[dates.length - 1];
+
+    el.innerHTML = `
+      <svg class="trend-svg" viewBox="0 0 ${W} ${H}" preserveAspectRatio="none">
+        ${gridLines}
+        <path class="trend-area meals" d="${buildArea(mealSeries, maxMeal)}" fill="var(--ember)" />
+        <path class="trend-area expenses" d="${buildArea(expSeries, maxExp)}" fill="var(--rust-bright)" />
+        <path class="trend-line meals" d="${buildPath(mealSeries, maxMeal)}" />
+        <path class="trend-line expenses" d="${buildPath(expSeries, maxExp)}" />
+        ${mealDots}
+        ${expDots}
+        <text x="${padL}" y="${H - 4}" font-size="10" fill="var(--ink-500)" font-family="var(--font-mono)">${escapeHtml(firstLabel)}</text>
+        <text x="${W - padR}" y="${H - 4}" font-size="10" fill="var(--ink-500)" font-family="var(--font-mono)" text-anchor="end">${escapeHtml(lastLabel)}</text>
+      </svg>
+      <div class="trend-legend">
+        <span><i class="swatch meals"></i> Meal points / day</span>
+        <span><i class="swatch expenses"></i> Expenses / day</span>
+      </div>
+    `;
+  }
+
+  // ---------------- Expenses by day, by buyer (stacked bar, inline SVG) ----------------
+
+  const CHART_PALETTE = ['#d9a552', '#a4432c', '#4c7a4f', '#7a9ec2', '#b06fae', '#c2895a', '#6f9e8c', '#c25a6f'];
+
+  function renderExpenseDayChart(rows) {
+    const el = $('#expenseDayChart');
+    if (!rows || !rows.length) {
+      el.innerHTML = '<p class="empty-state">No expense data yet.</p>';
+      return;
+    }
+
+    // Pivot the flat (date, buyer, amount) rows into { date -> { buyer -> amount } }
+    // and collect the sorted list of dates + the sorted list of distinct buyers.
+    const dates = [];
+    const buyerSet = new Set();
+    const byDate = {};
+    rows.forEach((r) => {
+      buyerSet.add(r.buyer_name);
+      if (!byDate[r.entry_date]) { byDate[r.entry_date] = {}; dates.push(r.entry_date); }
+      byDate[r.entry_date][r.buyer_name] = r.amount;
+    });
+    dates.sort();
+    const buyers = Array.from(buyerSet).sort();
+    const buyerColor = Object.fromEntries(buyers.map((b, i) => [b, CHART_PALETTE[i % CHART_PALETTE.length]]));
+
+    const dayTotals = dates.map((d) => buyers.reduce((sum, b) => sum + (byDate[d][b] || 0), 0));
+    const maxTotal = Math.max(...dayTotals, 1);
+
+    const W = 680;
+    const barW = Math.max(18, Math.min(48, Math.floor((W - 60) / dates.length) - 8));
+    const gap = 10;
+    const chartW = Math.max(W, dates.length * (barW + gap) + 60);
+    const H = 260, padT = 16, padB = 34, padL = 46;
+    const plotH = H - padT - padB;
+
+    const gridLines = [0, 0.25, 0.5, 0.75, 1].map((f) => {
+      const y = padT + plotH * (1 - f);
+      const label = (maxTotal * f).toFixed(0);
+      return `<line class="grid-line" x1="${padL}" y1="${y}" x2="${chartW - 10}" y2="${y}" />
+              <text class="amount-axis-label" x="${padL - 6}" y="${y + 3}" text-anchor="end">${label}</text>`;
+    }).join('');
+
+    const bars = dates.map((d, i) => {
+      const x = padL + 14 + i * (barW + gap);
+      let yCursor = padT + plotH;
+      const segments = buyers.map((b) => {
+        const amt = byDate[d][b] || 0;
+        if (amt <= 0) return '';
+        const segH = (amt / maxTotal) * plotH;
+        yCursor -= segH;
+        return `<rect x="${x}" y="${yCursor.toFixed(1)}" width="${barW}" height="${segH.toFixed(1)}" fill="${buyerColor[b]}" rx="2">
+                  <title>${escapeHtml(d)} — ${escapeHtml(b)}: ${amt.toFixed(2)}</title>
+                </rect>`;
+      }).join('');
+      const dayTotal = dayTotals[i];
+      const labelY = padT + plotH + 16;
+      // Rotate date labels when there are many days, to avoid overlap.
+      const shortLabel = d.slice(5); // MM-DD
+      return `${segments}
+              <text class="day-axis-label" x="${x + barW / 2}" y="${labelY}" text-anchor="middle">${escapeHtml(shortLabel)}</text>
+              <text class="day-axis-label" x="${x + barW / 2}" y="${(padT + plotH - (dayTotal / maxTotal) * plotH - 6).toFixed(1)}" text-anchor="middle" fill="var(--ink-700)">${dayTotal.toFixed(0)}</text>`;
+    }).join('');
+
+    const legend = buyers.map((b) => `<span><i class="swatch" style="background:${buyerColor[b]}"></i>${escapeHtml(b)}</span>`).join('');
+
+    el.innerHTML = `
+      <div style="overflow-x:auto;">
+        <svg class="expense-day-svg" viewBox="0 0 ${chartW} ${H}" style="min-width:${chartW}px;">
+          ${gridLines}
+          ${bars}
+        </svg>
+      </div>
+      <div class="expense-day-legend">${legend}</div>
+    `;
+  }
+
+  function renderBalances(balances, targetSel = '#balanceRows') {
+    const tbody = $(targetSel);
     if (!balances.length) {
       tbody.innerHTML = '<tr><td colspan="5" class="empty-state">No data yet.</td></tr>';
       return;
@@ -255,6 +478,120 @@
     if (event === 'session_expired') return 'warn';
     return 'neutral';
   };
+
+  // ---------------- Reports (daily / weekly / monthly) ----------------
+
+  const reportState = { period: 'daily', anchorDate: todayStr() };
+  let lastReportData = null;
+
+  function todayStr() {
+    const d = new Date();
+    const pad = (n) => String(n).padStart(2, '0');
+    return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}`;
+  }
+
+  function shiftDateStr(dateStr, days) {
+    const [y, m, d] = dateStr.split('-').map(Number);
+    const dt = new Date(Date.UTC(y, m - 1, d));
+    dt.setUTCDate(dt.getUTCDate() + days);
+    const pad = (n) => String(n).padStart(2, '0');
+    return `${dt.getUTCFullYear()}-${pad(dt.getUTCMonth() + 1)}-${pad(dt.getUTCDate())}`;
+  }
+
+  async function loadReport() {
+    try {
+      const data = await apiFetch(`/api/reports?period=${reportState.period}&date=${reportState.anchorDate}`);
+      if (!data.ok) return;
+      lastReportData = data;
+      renderReport(data);
+    } catch (e) {}
+  }
+
+  function renderReport(data) {
+    $('#reportLabel').textContent = data.label;
+    $$('.report-period-btn').forEach((b) => b.classList.toggle('active', b.dataset.period === data.period));
+
+    $('#reportStatGrid').innerHTML = `
+      <div class="stat-card">
+        <div class="stat-label">Meal Points</div>
+        <div class="stat-value">${data.total_points}</div>
+        <div class="stat-sub">across ${data.meal_totals.length} people</div>
+      </div>
+      <div class="stat-card">
+        <div class="stat-label">Total Expenses</div>
+        <div class="stat-value">${data.total_amount.toFixed(2)}</div>
+        <div class="stat-sub">across ${data.expense_totals.length} buyers</div>
+      </div>
+      <div class="stat-card">
+        <div class="stat-label">Cost per Point</div>
+        <div class="stat-value">${data.rate_per_point.toFixed(2)}</div>
+        <div class="stat-sub">${escapeHtml(data.start_date)} → ${escapeHtml(data.end_date)}</div>
+      </div>
+    `;
+
+    renderMealChart(data.meal_totals, '#reportMealChart');
+    renderExpenseChart(data.expense_totals, '#reportExpenseChart');
+    renderBalances(data.balances, '#reportBalanceRows');
+  }
+
+  $$('.report-period-btn').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      reportState.period = btn.dataset.period;
+      loadReport();
+    });
+  });
+  $('#reportPrev').addEventListener('click', () => {
+    reportState.anchorDate = shiftDateStr(lastReportData ? lastReportData.start_date : reportState.anchorDate, -1);
+    loadReport();
+  });
+  $('#reportNext').addEventListener('click', () => {
+    reportState.anchorDate = shiftDateStr(lastReportData ? lastReportData.end_date : reportState.anchorDate, 1);
+    loadReport();
+  });
+  $('#reportToday').addEventListener('click', () => {
+    reportState.anchorDate = todayStr();
+    loadReport();
+  });
+  $('#reportPrint').addEventListener('click', () => window.print());
+  $('#reportExport').addEventListener('click', () => exportReportCsv());
+
+  function csvSafe(value) {
+    let s = String(value == null ? '' : value);
+    if (/^[=+\-@]/.test(s)) s = "'" + s;
+    if (/[",\n]/.test(s)) s = '"' + s.replace(/"/g, '""') + '"';
+    return s;
+  }
+
+  function exportReportCsv() {
+    if (!lastReportData) return;
+    const d = lastReportData;
+    const lines = [
+      `MealTrack admin report,${csvSafe(d.label)}`,
+      `Period,${csvSafe(d.period)}`,
+      `Range,${csvSafe(d.start_date)} to ${csvSafe(d.end_date)}`,
+      '',
+      'Meals',
+      'Date,Person,Points',
+      ...d.meals.map((m) => `${csvSafe(m.entry_date)},${csvSafe(m.person_name)},${csvSafe(m.points)}`),
+      '',
+      'Expenses',
+      'Date,Item,Amount,Buyer',
+      ...d.expenses.map((x) => `${csvSafe(x.entry_date)},${csvSafe(x.item_name)},${csvSafe(x.amount.toFixed(2))},${csvSafe(x.buyer_name)}`),
+      '',
+      `Total meal points,${d.total_points}`,
+      `Total expenses,${d.total_amount.toFixed(2)}`,
+      `Cost per point,${d.rate_per_point.toFixed(2)}`,
+    ];
+    const blob = new Blob([lines.join('\r\n')], { type: 'text/csv;charset=utf-8;' });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = `mealtrack-admin-${d.period}-${d.anchor_date}.csv`;
+    document.body.appendChild(a);
+    a.click();
+    document.body.removeChild(a);
+    URL.revokeObjectURL(url);
+  }
 
   async function loadAccessLogs() {
     try {
