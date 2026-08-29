@@ -1,132 +1,21 @@
-<!DOCTYPE html>
-<html lang="en">
-<head>
-<meta charset="UTF-8">
-<meta name="viewport" content="width=device-width, initial-scale=1.0">
-<title>MealTrack Admin — Security &amp; Analytics</title>
-<link rel="stylesheet" href="{{ url_for('static', filename='css/style.css') }}">
-<link rel="stylesheet" href="{{ url_for('static', filename='css/admin.css') }}">
-</head>
-<body>
+/* ==========================================================================
+   MealTrack — Admin-only overrides
+   Admin reads as the "elevated" surface: crimson accent, tighter data
+   density. Builds on style.css + dashboard.css.
+   ========================================================================== */
 
-<!-- ===================== ADMIN PIN GATE ===================== -->
-<div class="gate" id="gate">
-  <div class="gate-card">
-    <p class="gate-eyebrow" style="color:var(--rust)">Admin · Elevated Access</p>
-    <h1 class="gate-title">Security Console</h1>
-    <p class="gate-sub">Enter the 6-digit admin PIN. This is a separate credential from the household PIN, and every attempt — success or failure — is written to the immutable access log.</p>
+.admin-shell .tab.active { color: var(--rust-bright); border-color: var(--rust-bright); }
+.admin-shell .gate-card::before { animation-duration: 3.5s; } /* slightly faster scan = "elevated access" */
 
-    <div class="pin-dots" id="pinDots">
-      <span class="pin-dot"></span><span class="pin-dot"></span><span class="pin-dot"></span>
-      <span class="pin-dot"></span><span class="pin-dot"></span><span class="pin-dot"></span>
-    </div>
-    <input type="text" inputmode="numeric" class="pin-input" id="pinInput" maxlength="6" autocomplete="off">
+.session-list-note { font-size: 11.5px; color: var(--ink-500); margin-top: 4px; }
 
-    <p class="gate-error" id="gateError"></p>
+/* ---- Expenses by day-and-buyer (stacked bar chart, inline SVG) ---- */
+.expense-day-chart-wrap { margin-top: 14px; padding: 0 24px 20px; }
+.expense-day-svg { width: 100%; height: auto; display: block; overflow: visible; }
+.expense-day-svg .day-axis-label { font-size: 10px; fill: var(--ink-500); font-family: var(--font-mono); }
+.expense-day-svg .amount-axis-label { font-size: 10px; fill: var(--ink-500); font-family: var(--font-mono); }
+.expense-day-svg .grid-line { stroke: var(--hairline); stroke-width: 1; }
+.expense-day-legend { display: flex; gap: 16px; margin-top: 14px; flex-wrap: wrap; font-size: 12px; color: var(--ink-700); }
+.expense-day-legend span { display: inline-flex; align-items: center; gap: 6px; }
+.expense-day-legend .swatch { width: 10px; height: 10px; border-radius: 2px; display: inline-block; }
 
-    <div class="keypad" id="keypad">
-      <button data-key="1">1</button><button data-key="2">2</button><button data-key="3">3</button>
-      <button data-key="4">4</button><button data-key="5">5</button><button data-key="6">6</button>
-      <button data-key="7">7</button><button data-key="8">8</button><button data-key="9">9</button>
-      <button class="key-clear" data-action="clear">CLR</button>
-      <button data-key="0">0</button>
-      <button class="key-back" data-action="back">⌫</button>
-    </div>
-
-    <div class="gate-footer">
-      <a href="/">← Back to ledger</a>
-    </div>
-  </div>
-</div>
-
-<!-- ===================== ADMIN SHELL ===================== -->
-<div class="admin-shell" id="app">
-  <div class="topbar admin-topbar">
-    <div class="brand">
-      <span class="brand-mark">MealTrack</span>
-      <span class="brand-tag" style="color:#e8a87c;">Security Console</span>
-    </div>
-    <div class="session-chip">
-      <span class="session-timer" id="sessionTimer">20:00</span>
-      <button class="btn-ghost" id="logoutBtn">Lock</button>
-    </div>
-  </div>
-
-  <div class="tabs">
-    <div class="tab active" data-view="overview">Overview</div>
-    <div class="tab" data-view="balances">Balances</div>
-    <div class="tab" data-view="access">Access Log</div>
-    <div class="tab" data-view="audit">Audit Log</div>
-    <div class="tab" data-view="sessions">Sessions</div>
-  </div>
-
-  <div class="view active" id="view-overview">
-    <div class="zt-banner">
-      <span class="status-dot"></span>
-      Zero-trust: every request below was re-verified server-side against a live, device-bound, admin-scoped session — not inferred from a cookie.
-    </div>
-
-    <div class="admin-grid" id="statGrid"></div>
-
-    <div class="panel chart-panel">
-      <h2 class="panel-title">Meal points by person</h2>
-      <div class="bar-chart" id="mealChart"></div>
-    </div>
-
-    <div class="panel chart-panel">
-      <h2 class="panel-title">Expenses by buyer</h2>
-      <div class="bar-chart" id="expenseChart"></div>
-    </div>
-  </div>
-
-  <div class="view" id="view-balances">
-    <div class="panel">
-      <div class="panel-head">
-        <h2 class="panel-title">Who owes whom</h2>
-        <span class="panel-note">Net = amount spent − (their meal points × cost-per-point)</span>
-      </div>
-      <div style="overflow-x:auto;">
-        <table class="ledger-table">
-          <thead><tr><th>Person</th><th>Points</th><th>Spent</th><th>Owed (meals)</th><th>Net</th></tr></thead>
-          <tbody id="balanceRows"><tr><td colspan="5" class="empty-state">Loading…</td></tr></tbody>
-        </table>
-      </div>
-    </div>
-  </div>
-
-  <div class="view" id="view-access">
-    <div class="panel">
-      <div class="panel-head">
-        <h2 class="panel-title">Access &amp; visit log</h2>
-        <span class="panel-note">Every visit, PIN attempt (pass/fail), and session event — append-only</span>
-      </div>
-      <div id="accessLogList" style="padding: 8px 24px 20px;"></div>
-    </div>
-  </div>
-
-  <div class="view" id="view-audit">
-    <div class="panel">
-      <div class="panel-head">
-        <h2 class="panel-title">Edit &amp; delete audit log</h2>
-        <span class="panel-note">Every create, edit, and delete of meal/expense entries — append-only</span>
-      </div>
-      <div id="auditLogList" style="padding: 8px 24px 20px;"></div>
-    </div>
-  </div>
-
-  <div class="view" id="view-sessions">
-    <div class="panel">
-      <div class="panel-head">
-        <h2 class="panel-title">Live &amp; recent sessions</h2>
-        <span class="panel-note">Tokens are truncated — full tokens are never displayed, even here</span>
-      </div>
-      <div id="sessionList" style="padding: 8px 24px 20px;"></div>
-    </div>
-  </div>
-</div>
-
-<div class="toast" id="toast"></div>
-
-<script src="{{ url_for('static', filename='js/admin.js') }}"></script>
-</body>
-</html>
