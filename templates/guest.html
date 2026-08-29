@@ -1,0 +1,195 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>MealTrack — Guest View</title>
+<link rel="stylesheet" href="{{ url_for('static', filename='css/style.css') }}">
+<link rel="stylesheet" href="{{ url_for('static', filename='css/dashboard.css') }}">
+<link rel="stylesheet" href="{{ url_for('static', filename='css/guest.css') }}">
+</head>
+<body>
+
+<!-- ===================== GUEST PIN GATE ===================== -->
+<div class="gate" id="gate">
+  <div class="gate-card">
+    <p class="gate-eyebrow">Guest · Read-Only</p>
+    <h1 class="gate-title">Guest View</h1>
+    <p class="gate-sub">Enter the 5-digit guest PIN to see meal and expense totals. This link only shows data — it can never add, edit, or delete anything.</p>
+
+    <div class="pin-dots" id="pinDots">
+      <span class="pin-dot"></span><span class="pin-dot"></span><span class="pin-dot"></span>
+      <span class="pin-dot"></span><span class="pin-dot"></span>
+    </div>
+    <input type="text" inputmode="numeric" class="pin-input" id="pinInput" maxlength="5" autocomplete="off">
+
+    <p class="gate-error" id="gateError"></p>
+
+    <div class="keypad" id="keypad">
+      <button data-key="1">1</button><button data-key="2">2</button><button data-key="3">3</button>
+      <button data-key="4">4</button><button data-key="5">5</button><button data-key="6">6</button>
+      <button data-key="7">7</button><button data-key="8">8</button><button data-key="9">9</button>
+      <button class="key-clear" data-action="clear">CLR</button>
+      <button data-key="0">0</button>
+      <button class="key-back" data-action="back">⌫</button>
+    </div>
+
+    <div class="gate-footer">
+      <a href="/">← Back to ledger</a>
+    </div>
+  </div>
+</div>
+
+<!-- ===================== GUEST SHELL ===================== -->
+<div class="admin-shell guest-shell" id="app">
+  <div class="topbar admin-topbar guest-topbar">
+    <div class="brand">
+      <span class="brand-icon" aria-hidden="true">
+        <svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="1.6"><circle cx="12" cy="12" r="8.5"/><path d="M12 7.5v5l3.2 2" stroke-linecap="round" stroke-linejoin="round"/></svg>
+      </span>
+      <span class="brand-text">
+        <span class="brand-mark">MealTrack</span>
+        <span class="brand-tag">Guest View · Read-Only</span>
+      </span>
+    </div>
+    <div class="session-chip">
+      <span class="session-timer" id="sessionTimer">20:00</span>
+      <button class="btn-ghost" id="logoutBtn">Lock</button>
+    </div>
+  </div>
+
+  <div class="tabs">
+    <div class="tab active" data-view="overview">Overview</div>
+    <div class="tab" data-view="meals">Meals</div>
+    <div class="tab" data-view="expenses">Expenses</div>
+    <div class="tab" data-view="balances">Balances</div>
+    <div class="tab" data-view="reports">Reports</div>
+  </div>
+
+  <div class="view active" id="view-overview">
+    <div class="readonly-banner">
+      <span class="status-dot"></span>
+      You're viewing live totals with a guest PIN — nothing on this page can be added, edited, or deleted.
+    </div>
+
+    <div class="admin-grid" id="statGrid"></div>
+
+    <div class="panel chart-panel">
+      <h2 class="panel-title">Meal points by person</h2>
+      <div class="bar-chart" id="mealChart"></div>
+    </div>
+
+    <div class="panel chart-panel">
+      <h2 class="panel-title">Expenses by buyer</h2>
+      <div class="bar-chart" id="expenseChart"></div>
+    </div>
+
+    <div class="panel chart-panel">
+      <h2 class="panel-title">Daily trend</h2>
+      <div class="trend-chart-wrap" id="trendChart"></div>
+    </div>
+  </div>
+
+  <div class="view" id="view-meals">
+    <div class="panel">
+      <div class="panel-head">
+        <h2 class="panel-title">All meal entries</h2>
+        <span class="panel-note">View only</span>
+      </div>
+      <div style="overflow-x:auto;">
+        <table class="ledger-table">
+          <thead><tr><th>Date</th><th>Person</th><th>Points</th></tr></thead>
+          <tbody id="mealRows"><tr><td colspan="3" class="empty-state">Loading…</td></tr></tbody>
+        </table>
+      </div>
+    </div>
+  </div>
+
+  <div class="view" id="view-expenses">
+    <div class="panel">
+      <div class="panel-head">
+        <h2 class="panel-title">All expense entries</h2>
+        <span class="panel-note">View only</span>
+      </div>
+      <div style="overflow-x:auto;">
+        <table class="ledger-table">
+          <thead><tr><th>Date</th><th>Item</th><th>Amount</th><th>Buyer</th></tr></thead>
+          <tbody id="expenseRows"><tr><td colspan="4" class="empty-state">Loading…</td></tr></tbody>
+        </table>
+      </div>
+    </div>
+  </div>
+
+  <div class="view" id="view-balances">
+    <div class="panel">
+      <div class="panel-head">
+        <h2 class="panel-title">Who owes whom</h2>
+        <span class="panel-note">Net = amount spent − (their meal points × cost-per-point)</span>
+      </div>
+      <div style="overflow-x:auto;">
+        <table class="ledger-table">
+          <thead><tr><th>Person</th><th>Points</th><th>Spent</th><th>Owed (meals)</th><th>Net</th></tr></thead>
+          <tbody id="balanceRows"><tr><td colspan="5" class="empty-state">Loading…</td></tr></tbody>
+        </table>
+      </div>
+    </div>
+  </div>
+
+  <div class="view" id="view-reports">
+    <div class="panel">
+      <div class="panel-head">
+        <h2 class="panel-title">Reports</h2>
+        <span class="panel-note">Daily, weekly &amp; monthly summaries · View only</span>
+      </div>
+
+      <div class="report-toolbar no-print">
+        <div class="report-periods">
+          <button type="button" class="report-period-btn active" data-period="daily">Daily</button>
+          <button type="button" class="report-period-btn" data-period="weekly">Weekly</button>
+          <button type="button" class="report-period-btn" data-period="monthly">Monthly</button>
+        </div>
+        <div class="report-nav">
+          <button type="button" class="icon-btn" id="reportPrev" title="Previous period">
+            <svg viewBox="0 0 20 20" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M12 4.5 6.5 10l5.5 5.5" stroke-linecap="round" stroke-linejoin="round"/></svg>
+          </button>
+          <span class="report-label" id="reportLabel">—</span>
+          <button type="button" class="icon-btn" id="reportNext" title="Next period">
+            <svg viewBox="0 0 20 20" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.8"><path d="m8 4.5 5.5 5.5L8 15.5" stroke-linecap="round" stroke-linejoin="round"/></svg>
+          </button>
+          <button type="button" class="btn-secondary" id="reportToday">Today</button>
+        </div>
+        <div class="report-actions">
+          <button type="button" class="btn-secondary" id="reportExport">Export CSV</button>
+          <button type="button" class="btn-primary" id="reportPrint">Print</button>
+        </div>
+      </div>
+
+      <div class="admin-grid" id="reportStatGrid"></div>
+
+      <div class="report-cols">
+        <div class="chart-panel">
+          <h3 class="panel-title">Meal points by person</h3>
+          <div class="bar-chart" id="reportMealChart"></div>
+        </div>
+        <div class="chart-panel">
+          <h3 class="panel-title">Expenses by buyer</h3>
+          <div class="bar-chart" id="reportExpenseChart"></div>
+        </div>
+      </div>
+
+      <div class="report-table-head">Balances for this period</div>
+      <div style="overflow-x:auto;">
+        <table class="ledger-table">
+          <thead><tr><th>Person</th><th>Points</th><th>Spent</th><th>Owed (meals)</th><th>Net</th></tr></thead>
+          <tbody id="reportBalanceRows"><tr><td colspan="5" class="empty-state">Loading…</td></tr></tbody>
+        </table>
+      </div>
+    </div>
+  </div>
+</div>
+
+<div class="toast" id="toast"></div>
+
+<script src="{{ url_for('static', filename='js/guest.js') }}"></script>
+</body>
+</html>
