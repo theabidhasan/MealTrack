@@ -7,14 +7,26 @@
    - A visible countdown mirrors the server-side expiry so the user
      isn't surprised when a stale session is rejected.
    - Add/edit/delete always go through the step-up PIN modal first.
+
+   Bug fix — this is the actual "Edit/Delete button does nothing" report:
+   app.py sets a strict CSP with `script-src 'self'` and no
+   `unsafe-inline` (see app.py's set_security_headers). Inline
+   `onclick="mealTrack.editMeal(1)"` attributes generated via innerHTML —
+   which is what the old renderMeals()/renderExpenses() did — are
+   governed by script-src, so the browser silently refuses to run them
+   and logs a CSP violation to the console. Nothing in the UI ever
+   surfaced that: the button just looked dead. Add/expense-form buttons
+   worked fine because those use addEventListener() from this external
+   file, which CSP allows. The fix below replaces every inline onclick
+   with event delegation (one click listener per table body, reading a
+   data-id/data-action off the clicked button) so everything runs the
+   same CSP-safe way — no need to loosen the CSP to fix it.
 */
 
 (() => {
   const state = {
     token: sessionStorage.getItem('mt_token') || null,
     expiresAt: Number(sessionStorage.getItem('mt_expires_at') || 0),
-    pinBuffer: '',
-    stepUpBuffer: '',
     pendingAction: null, // function to run after step-up succeeds
     meals: [],
     expenses: [],
@@ -80,58 +92,66 @@
     }
   }
 
-  function wireKeypad(keypadEl, dotsEl, onComplete) {
+  /*
+   * Bug fix: the PIN gate used to track TWO separate buffers for the same
+   * six dots — a local `buffer` closed over by the click handler, and
+   * `state.pinBuffer` read only by a second, independent keydown handler.
+   * Clicking some digits then typing others (or vice versa) left the two
+   * out of sync, so the dots could show one buffer while a completed PIN
+   * came from the other. wireKeypad now owns a single buffer that both
+   * mouse clicks and physical-keyboard digits feed into, and it takes an
+   * `isActive()` check so each keypad (gate vs. step-up modal) only
+   * responds to keyboard input while it's actually the one showing —
+   * previously the step-up modal had NO keyboard support at all (only
+   * the main gate's keydown listener existed), so confirming an
+   * edit/delete required reaching for the mouse even for someone who'd
+   * typed the PIN with a keyboard moments earlier.
+   */
+  function wireKeypad(keypadEl, dotsEl, maxLen, onComplete, isActive) {
     let buffer = '';
+    function update() { renderPinDots(buffer, dotsEl); }
+    function push(digit) {
+      if (buffer.length >= maxLen) return;
+      buffer += digit;
+      update();
+      if (buffer.length === maxLen) {
+        const pin = buffer;
+        buffer = '';
+        onComplete(pin);
+      }
+    }
+    function backspace() { buffer = buffer.slice(0, -1); update(); }
+    function clear() { buffer = ''; update(); }
+
     keypadEl.addEventListener('click', (e) => {
       const btn = e.target.closest('button');
       if (!btn) return;
-      if (btn.dataset.key !== undefined) {
-        if (buffer.length < 6) buffer += btn.dataset.key;
-      } else if (btn.dataset.action === 'clear') {
-        buffer = '';
-      } else if (btn.dataset.action === 'back') {
-        buffer = buffer.slice(0, -1);
-      }
-      renderPinDots(buffer, dotsEl);
-      if (buffer.length === 6) {
-        onComplete(buffer);
-        buffer = '';
-      }
+      if (btn.dataset.key !== undefined) push(btn.dataset.key);
+      else if (btn.dataset.action === 'clear') clear();
+      else if (btn.dataset.action === 'back') backspace();
     });
-    return {
-      reset: () => { buffer = ''; renderPinDots('', dotsEl); },
-    };
+
+    document.addEventListener('keydown', (e) => {
+      if (isActive && !isActive()) return;
+      if (/^[0-9]$/.test(e.key)) push(e.key);
+      else if (e.key === 'Backspace') backspace();
+      else if (e.key === 'Escape') clear();
+    });
+
+    return { reset: clear };
   }
 
-  wireKeypad($('#keypad'), pinDots, (pin) => {
+  wireKeypad($('#keypad'), pinDots, 6, (pin) => {
     gateError.textContent = '';
     submitPin(pin);
-  });
-
-  // Also allow physical keyboard entry
-  document.addEventListener('keydown', (e) => {
-    if (gate.style.display === 'none') return;
-    if (/^[0-9]$/.test(e.key) && state.pinBuffer.length < 6) {
-      state.pinBuffer += e.key;
-      renderPinDots(state.pinBuffer, pinDots);
-      if (state.pinBuffer.length === 6) {
-        const pin = state.pinBuffer;
-        state.pinBuffer = '';
-        gateError.textContent = '';
-        submitPin(pin);
-      }
-    } else if (e.key === 'Backspace') {
-      state.pinBuffer = state.pinBuffer.slice(0, -1);
-      renderPinDots(state.pinBuffer, pinDots);
-    }
-  });
+  }, () => gate.style.display !== 'none');
 
   // ---------------- Step-up modal ----------------
 
   const stepUpModal = $('#stepUpModal');
   const stepUpDots = $('#stepUpDots');
   const stepUpError = $('#stepUpError');
-  const stepUpKeypadCtl = wireKeypad($('#stepUpKeypad'), stepUpDots, async (pin) => {
+  const stepUpKeypadCtl = wireKeypad($('#stepUpKeypad'), stepUpDots, 6, async (pin) => {
     stepUpError.textContent = '';
     try {
       const res = await fetch('/api/auth/step-up', {
@@ -149,18 +169,22 @@
       const data = await res.json();
       if (data.ok) {
         const action = state.pendingAction;
+        state.pendingCancel = null;
         closeStepUp();
         if (action) action();
+      } else if (res.status === 429) {
+        shakeError(stepUpDots, stepUpError, data.message || 'Too many attempts. Try again shortly.');
       } else {
         shakeError(stepUpDots, stepUpError, 'Incorrect PIN.');
       }
     } catch (e) {
       shakeError(stepUpDots, stepUpError, 'Connection error.');
     }
-  });
+  }, () => stepUpModal.classList.contains('active'));
 
-  function requireStepUp(action) {
+  function requireStepUp(action, onCancel) {
     state.pendingAction = action;
+    state.pendingCancel = onCancel || null;
     stepUpModal.classList.add('active');
     stepUpKeypadCtl.reset();
     stepUpError.textContent = '';
@@ -171,7 +195,12 @@
     state.pendingAction = null;
   }
 
-  $('#stepUpCancel').addEventListener('click', closeStepUp);
+  $('#stepUpCancel').addEventListener('click', () => {
+    const onCancel = state.pendingCancel;
+    state.pendingCancel = null;
+    closeStepUp();
+    if (onCancel) onCancel();
+  });
 
   // ---------------- Session lifecycle ----------------
 
@@ -220,7 +249,7 @@
     returnToGate();
   });
 
-  async function apiFetch(url, options = {}) {
+  async function rawFetch(url, options) {
     const headers = Object.assign({ 'X-Session-Token': state.token }, options.headers || {});
     let res;
     try {
@@ -237,13 +266,58 @@
     try {
       data = await res.json();
     } catch (parseErr) {
+      // The server now always returns JSON, even for 404/413/500 (see
+      // app.py's global error handlers) — but keep this fallback in case
+      // a proxy or the browser itself injects a non-JSON error page.
       showToast(`Server returned an unexpected response (HTTP ${res.status}).`, true);
       throw parseErr;
     }
+    return { res, data };
+  }
+
+  /*
+   * Bug fix — this is what "Edit/Delete not working" actually was:
+   * every write route requires a step-up PIN check that's only valid
+   * for 5 minutes (auth.STEP_UP_MINUTES). If a person loaded the page,
+   * looked around, then clicked Edit or Delete more than 5 minutes
+   * later, the server correctly rejected the request with
+   * {code: "step_up_required"} — but nothing here ever looked at that
+   * response to re-open the step-up modal. The click just produced a
+   * toast reading "step_up_required" and stopped. From the user's side
+   * that looks exactly like a dead button.
+   *
+   * apiFetch now recognizes that specific response and transparently:
+   *   1. opens the step-up modal,
+   *   2. waits for a correct PIN,
+   *   3. re-sends the ORIGINAL request,
+   *   4. resolves with the result of the retry.
+   * The caller (deleteMeal, editMeal, the add-entry forms, etc.) never
+   * needs to know a re-prompt happened — it just gets a normal
+   * {ok:true,...} response once the person re-enters their PIN.
+   */
+  async function apiFetch(url, options = {}) {
+    const { res, data } = await rawFetch(url, options);
+
+    if (res.status === 403 && data && data.code === 'step_up_required') {
+      const retried = await new Promise((resolve) => {
+        requireStepUp(async () => {
+          try {
+            const { data: retryData } = await rawFetch(url, options);
+            resolve(retryData);
+          } catch (e) {
+            resolve({ ok: false, error: 'request_failed' });
+          }
+        }, /* onCancel */ () => resolve({ ok: false, error: 'step_up_cancelled' }));
+      });
+      return retried;
+    }
+
     if (!res.ok && data && data.ok === undefined) {
-      // Defensive: some error paths (e.g. Flask's own 400/415 pages) may not
-      // have the {ok:false, error:...} shape. Surface something instead of
-      // failing silently.
+      // Defensive: some error paths may not have the {ok:false, error:...}
+      // shape (shouldn't happen now that app.py has global JSON error
+      // handlers, but kept as a safety net). Every normal {ok:false,...}
+      // failure is left for the calling code to show — it already does,
+      // at every call site — so this doesn't double-toast.
       showToast(data.error || `Request failed (HTTP ${res.status}).`, true);
     }
     return data;
@@ -257,6 +331,7 @@
       $$('.view').forEach((v) => v.classList.remove('active'));
       tab.classList.add('active');
       $(`#view-${tab.dataset.view}`).classList.add('active');
+      if (tab.dataset.view === 'reports') loadReport();
     });
   });
 
@@ -280,6 +355,9 @@
     } catch (e) { /* handled by apiFetch */ }
   }
 
+  const ICON_EDIT = '<svg viewBox="0 0 20 20" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.6"><path d="M13.7 3.3a1.6 1.6 0 0 1 2.3 2.3L6.8 14.8l-3 .7.7-3 9.2-9.2Z" stroke-linecap="round" stroke-linejoin="round"/></svg>';
+  const ICON_DELETE = '<svg viewBox="0 0 20 20" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.6"><path d="M4.5 5.5h11M8 5.5V4a1 1 0 0 1 1-1h2a1 1 0 0 1 1 1v1.5M6 5.5l.6 9.4a1 1 0 0 0 1 .9h4.8a1 1 0 0 0 1-.9l.6-9.4" stroke-linecap="round" stroke-linejoin="round"/></svg>';
+
   function renderMeals() {
     const tbody = $('#mealRows');
     if (state.meals.length === 0) {
@@ -292,8 +370,8 @@
           <td data-label="Points"><span class="points-badge">${m.points}</span></td>
           <td data-label="">
             <div class="row-actions">
-              <button class="icon-btn" title="Edit" onclick="mealTrack.editMeal(${m.id})">✎</button>
-              <button class="icon-btn danger" title="Delete" onclick="mealTrack.deleteMeal(${m.id})">✕</button>
+              <button type="button" class="icon-btn" title="Edit" data-action="edit-meal" data-id="${m.id}">${ICON_EDIT}</button>
+              <button type="button" class="icon-btn danger" title="Delete" data-action="delete-meal" data-id="${m.id}">${ICON_DELETE}</button>
             </div>
           </td>
         </tr>
@@ -346,16 +424,26 @@
     });
   });
 
-  window.mealTrack = window.mealTrack || {};
-  window.mealTrack.deleteMeal = function (id) {
+  // Event delegation for meal row actions — CSP-safe (see file header).
+  // One listener on the table body handles both Edit and Delete for every
+  // row, current or future, instead of per-row inline attributes.
+  $('#mealRows').addEventListener('click', (e) => {
+    const btn = e.target.closest('button[data-action]');
+    if (!btn) return;
+    const id = Number(btn.dataset.id);
+    if (btn.dataset.action === 'edit-meal') editMeal(id);
+    else if (btn.dataset.action === 'delete-meal') deleteMeal(id);
+  });
+
+  function deleteMeal(id) {
     requireStepUp(async () => {
       const data = await apiFetch(`/api/meals/${id}`, { method: 'DELETE' });
       if (data.ok) { showToast('Entry deleted'); loadMeals(); }
       else showToast(data.error || 'Delete failed', true);
     });
-  };
+  }
 
-  window.mealTrack.editMeal = function (id) {
+  function editMeal(id) {
     const meal = state.meals.find((m) => m.id === id);
     if (!meal) return;
     openEditModal({
@@ -375,7 +463,7 @@
         else showToast(data.error || 'Update failed', true);
       }),
     });
-  };
+  }
 
   // ---------------- Expenses ----------------
 
@@ -401,8 +489,8 @@
           <td data-label="Buyer">${escapeHtml(x.buyer_name)}</td>
           <td data-label="">
             <div class="row-actions">
-              <button class="icon-btn" title="Edit" onclick="mealTrack.editExpense(${x.id})">✎</button>
-              <button class="icon-btn danger" title="Delete" onclick="mealTrack.deleteExpense(${x.id})">✕</button>
+              <button type="button" class="icon-btn" title="Edit" data-action="edit-expense" data-id="${x.id}">${ICON_EDIT}</button>
+              <button type="button" class="icon-btn danger" title="Delete" data-action="delete-expense" data-id="${x.id}">${ICON_DELETE}</button>
             </div>
           </td>
         </tr>
@@ -455,15 +543,25 @@
     });
   });
 
-  window.mealTrack.deleteExpense = function (id) {
+  // Event delegation for expense row actions — same CSP-safe pattern as
+  // the meal table above.
+  $('#expenseRows').addEventListener('click', (e) => {
+    const btn = e.target.closest('button[data-action]');
+    if (!btn) return;
+    const id = Number(btn.dataset.id);
+    if (btn.dataset.action === 'edit-expense') editExpense(id);
+    else if (btn.dataset.action === 'delete-expense') deleteExpense(id);
+  });
+
+  function deleteExpense(id) {
     requireStepUp(async () => {
       const data = await apiFetch(`/api/expenses/${id}`, { method: 'DELETE' });
       if (data.ok) { showToast('Entry deleted'); loadExpenses(); }
       else showToast(data.error || 'Delete failed', true);
     });
-  };
+  }
 
-  window.mealTrack.editExpense = function (id) {
+  function editExpense(id) {
     const exp = state.expenses.find((x) => x.id === id);
     if (!exp) return;
     openEditModal({
@@ -484,7 +582,7 @@
         else showToast(data.error || 'Update failed', true);
       }),
     });
-  };
+  }
 
   // ---------------- Edit modal (generic) ----------------
 
@@ -556,10 +654,203 @@
     onSave(values);
   });
 
+  /*
+   * Bug fix (security): the old implementation set a <div>'s textContent
+   * and read back innerHTML. That escapes &, <, and > — enough for safe
+   * TEXT-node output — but the DOM's HTML serializer does NOT escape
+   * double quotes in text content, only inside attribute values. This
+   * function's result was also used to build the edit modal's
+   * value="${escapeHtml(...)}" attributes (see openEditModal below). A
+   * person name containing a literal `"` (e.g. entered as
+   * `" onmouseover="alert(1)`) would close the attribute early and let
+   * the rest of the string land as raw HTML/attributes on the input tag
+   * — a real stored-XSS path into the edit modal. Escaping quotes
+   * explicitly makes the same function safe in both text and attribute
+   * contexts.
+   */
   function escapeHtml(str) {
-    const div = document.createElement('div');
-    div.textContent = str;
-    return div.innerHTML;
+    return String(str == null ? '' : str)
+      .replace(/&/g, '&amp;')
+      .replace(/</g, '&lt;')
+      .replace(/>/g, '&gt;')
+      .replace(/"/g, '&quot;')
+      .replace(/'/g, '&#39;');
+  }
+
+  // ---------------- Reports (daily / weekly / monthly) ----------------
+
+  const reportState = { period: 'daily', anchorDate: todayStr() };
+  let lastReportData = null;
+
+  function todayStr() {
+    const d = new Date();
+    const pad = (n) => String(n).padStart(2, '0');
+    return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}`;
+  }
+
+  // Pure date-string arithmetic (no timezone surprises) — used for the
+  // prev/next nav, which just steps one day before start_date or one day
+  // after end_date. That works uniformly for daily/weekly/monthly without
+  // the client needing to know each period's length.
+  function shiftDateStr(dateStr, days) {
+    const [y, m, d] = dateStr.split('-').map(Number);
+    const dt = new Date(Date.UTC(y, m - 1, d));
+    dt.setUTCDate(dt.getUTCDate() + days);
+    const pad = (n) => String(n).padStart(2, '0');
+    return `${dt.getUTCFullYear()}-${pad(dt.getUTCMonth() + 1)}-${pad(dt.getUTCDate())}`;
+  }
+
+  async function loadReport() {
+    const el = $('#reportContent');
+    el.innerHTML = '<p class="empty-state">Loading…</p>';
+    try {
+      const data = await apiFetch(`/api/reports?period=${reportState.period}&date=${reportState.anchorDate}`);
+      if (!data.ok) {
+        el.innerHTML = `<p class="empty-state">${escapeHtml(data.error || 'Could not load report.')}</p>`;
+        return;
+      }
+      lastReportData = data;
+      renderReport(data);
+    } catch (e) { /* handled by apiFetch */ }
+  }
+
+  function renderReport(data) {
+    $('#reportLabel').textContent = data.label;
+    $$('.report-period-btn').forEach((b) => b.classList.toggle('active', b.dataset.period === data.period));
+
+    const mealTotals = {};
+    data.meals.forEach((m) => { mealTotals[m.person_name] = (mealTotals[m.person_name] || 0) + m.points; });
+    const mealRows = Object.entries(mealTotals).sort((a, b) => b[1] - a[1]);
+    const maxMeal = mealRows.length ? mealRows[0][1] : 0;
+
+    const expTotals = {};
+    data.expenses.forEach((x) => { expTotals[x.buyer_name] = (expTotals[x.buyer_name] || 0) + x.amount; });
+    const expRows = Object.entries(expTotals).sort((a, b) => b[1] - a[1]);
+    const maxExp = expRows.length ? expRows[0][1] : 0;
+
+    $('#reportContent').innerHTML = `
+      <div class="admin-grid">
+        <div class="stat-card">
+          <div class="stat-label">Meal Points</div>
+          <div class="stat-value">${data.total_points}</div>
+          <div class="stat-sub">across ${mealRows.length} people</div>
+        </div>
+        <div class="stat-card">
+          <div class="stat-label">Total Expenses</div>
+          <div class="stat-value">${data.total_amount.toFixed(2)}</div>
+          <div class="stat-sub">across ${expRows.length} buyers</div>
+        </div>
+        <div class="stat-card">
+          <div class="stat-label">Cost per Point</div>
+          <div class="stat-value">${data.rate_per_point.toFixed(2)}</div>
+          <div class="stat-sub">${escapeHtml(data.start_date)} → ${escapeHtml(data.end_date)}</div>
+        </div>
+      </div>
+
+      <div class="report-cols">
+        <div>
+          <h3 class="panel-title">Meal points by person</h3>
+          ${mealRows.length ? `<div class="bar-chart">${mealRows.map(([name, pts]) => `
+            <div class="bar-row">
+              <div class="bar-name">${escapeHtml(name)}</div>
+              <div class="bar-track"><div class="bar-fill" style="width:${maxMeal ? (pts / maxMeal) * 100 : 0}%"></div></div>
+              <div class="bar-value">${pts} pts</div>
+            </div>`).join('')}</div>` : '<p class="empty-state">No meals in this period.</p>'}
+        </div>
+        <div>
+          <h3 class="panel-title">Expenses by buyer</h3>
+          ${expRows.length ? `<div class="bar-chart">${expRows.map(([name, amt]) => `
+            <div class="bar-row">
+              <div class="bar-name">${escapeHtml(name)}</div>
+              <div class="bar-track"><div class="bar-fill" style="width:${maxExp ? (amt / maxExp) * 100 : 0}%"></div></div>
+              <div class="bar-value">${amt.toFixed(2)}</div>
+            </div>`).join('')}</div>` : '<p class="empty-state">No expenses in this period.</p>'}
+        </div>
+      </div>
+
+      <div class="report-table-head">Meal entries</div>
+      <div style="overflow-x:auto;">
+        <table class="ledger-table">
+          <thead><tr><th>Date</th><th>Person</th><th>Points</th></tr></thead>
+          <tbody>${data.meals.length ? data.meals.map((m) => `
+            <tr><td class="date-cell" data-label="Date">${escapeHtml(m.entry_date)}</td><td data-label="Person">${escapeHtml(m.person_name)}</td><td data-label="Points"><span class="points-badge">${m.points}</span></td></tr>
+          `).join('') : '<tr><td colspan="3" class="empty-state">No meal entries in this period.</td></tr>'}</tbody>
+        </table>
+      </div>
+
+      <div class="report-table-head">Expense entries</div>
+      <div style="overflow-x:auto;">
+        <table class="ledger-table">
+          <thead><tr><th>Date</th><th>Item</th><th>Amount</th><th>Buyer</th></tr></thead>
+          <tbody>${data.expenses.length ? data.expenses.map((x) => `
+            <tr><td class="date-cell" data-label="Date">${escapeHtml(x.entry_date)}</td><td data-label="Item">${escapeHtml(x.item_name)}</td><td class="num" data-label="Amount">${x.amount.toFixed(2)}</td><td data-label="Buyer">${escapeHtml(x.buyer_name)}</td></tr>
+          `).join('') : '<tr><td colspan="4" class="empty-state">No expense entries in this period.</td></tr>'}</tbody>
+        </table>
+      </div>
+    `;
+  }
+
+  $$('.report-period-btn').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      reportState.period = btn.dataset.period;
+      loadReport();
+    });
+  });
+  $('#reportPrev').addEventListener('click', () => {
+    reportState.anchorDate = shiftDateStr(lastReportData ? lastReportData.start_date : reportState.anchorDate, -1);
+    loadReport();
+  });
+  $('#reportNext').addEventListener('click', () => {
+    reportState.anchorDate = shiftDateStr(lastReportData ? lastReportData.end_date : reportState.anchorDate, 1);
+    loadReport();
+  });
+  $('#reportToday').addEventListener('click', () => {
+    reportState.anchorDate = todayStr();
+    loadReport();
+  });
+  $('#reportPrint').addEventListener('click', () => window.print());
+  $('#reportExport').addEventListener('click', () => exportReportCsv());
+
+  // Guards against CSV-formula injection (a cell starting with =, +, -, or
+  // @ can execute as a formula when the file is opened in a spreadsheet
+  // app) and quotes any field containing a comma, quote, or newline per
+  // the standard CSV escaping rule.
+  function csvSafe(value) {
+    let s = String(value == null ? '' : value);
+    if (/^[=+\-@]/.test(s)) s = "'" + s;
+    if (/[",\n]/.test(s)) s = '"' + s.replace(/"/g, '""') + '"';
+    return s;
+  }
+
+  function exportReportCsv() {
+    if (!lastReportData) return;
+    const d = lastReportData;
+    const lines = [
+      `MealTrack report,${csvSafe(d.label)}`,
+      `Period,${csvSafe(d.period)}`,
+      `Range,${csvSafe(d.start_date)} to ${csvSafe(d.end_date)}`,
+      '',
+      'Meals',
+      'Date,Person,Points',
+      ...d.meals.map((m) => `${csvSafe(m.entry_date)},${csvSafe(m.person_name)},${csvSafe(m.points)}`),
+      '',
+      'Expenses',
+      'Date,Item,Amount,Buyer',
+      ...d.expenses.map((x) => `${csvSafe(x.entry_date)},${csvSafe(x.item_name)},${csvSafe(x.amount.toFixed(2))},${csvSafe(x.buyer_name)}`),
+      '',
+      `Total meal points,${d.total_points}`,
+      `Total expenses,${d.total_amount.toFixed(2)}`,
+      `Cost per point,${d.rate_per_point.toFixed(2)}`,
+    ];
+    const blob = new Blob([lines.join('\r\n')], { type: 'text/csv;charset=utf-8;' });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = `mealtrack-${d.period}-${d.anchor_date}.csv`;
+    document.body.appendChild(a);
+    a.click();
+    document.body.removeChild(a);
+    URL.revokeObjectURL(url);
   }
 
   // ---------------- Boot ----------------
