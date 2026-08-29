@@ -5,6 +5,7 @@
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
 <title>MealTrack Admin — Security &amp; Analytics</title>
 <link rel="stylesheet" href="{{ url_for('static', filename='css/style.css') }}">
+<link rel="stylesheet" href="{{ url_for('static', filename='css/dashboard.css') }}">
 <link rel="stylesheet" href="{{ url_for('static', filename='css/admin.css') }}">
 </head>
 <body>
@@ -34,7 +35,10 @@
     </div>
 
     <div class="gate-footer">
-      <a href="/">← Back to ledger</a>
+      <div class="links-row">
+        <a href="/">← Back to ledger</a>
+        <a href="/guest">Guest view →</a>
+      </div>
     </div>
   </div>
 </div>
@@ -43,8 +47,13 @@
 <div class="admin-shell" id="app">
   <div class="topbar admin-topbar">
     <div class="brand">
-      <span class="brand-mark">MealTrack</span>
-      <span class="brand-tag" style="color:#e8a87c;">Security Console</span>
+      <span class="brand-icon" aria-hidden="true">
+        <svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="1.6"><path d="M12 3 4.5 6v6c0 5 3.2 8.4 7.5 9.5 4.3-1.1 7.5-4.5 7.5-9.5V6L12 3Z" stroke-linejoin="round"/><path d="m9 12 2 2 4-4.2" stroke-linecap="round" stroke-linejoin="round"/></svg>
+      </span>
+      <span class="brand-text">
+        <span class="brand-mark">MealTrack</span>
+        <span class="brand-tag" style="color:#e8a87c;">Security Console</span>
+      </span>
     </div>
     <div class="session-chip">
       <span class="session-timer" id="sessionTimer">20:00</span>
@@ -54,7 +63,9 @@
 
   <div class="tabs">
     <div class="tab active" data-view="overview">Overview</div>
+    <div class="tab" data-view="expenses">Expenses</div>
     <div class="tab" data-view="balances">Balances</div>
+    <div class="tab" data-view="reports">Reports</div>
     <div class="tab" data-view="access">Access Log</div>
     <div class="tab" data-view="audit">Audit Log</div>
     <div class="tab" data-view="sessions">Sessions</div>
@@ -77,6 +88,21 @@
       <h2 class="panel-title">Expenses by buyer</h2>
       <div class="bar-chart" id="expenseChart"></div>
     </div>
+
+    <div class="panel chart-panel">
+      <h2 class="panel-title">Daily trend</h2>
+      <div class="trend-chart-wrap" id="trendChart"></div>
+    </div>
+  </div>
+
+  <div class="view" id="view-expenses">
+    <div class="panel">
+      <div class="panel-head">
+        <h2 class="panel-title">Expenses by day, by buyer</h2>
+        <span class="panel-note">Each bar is one day's total; segments show who bought what that day</span>
+      </div>
+      <div class="expense-day-chart-wrap" id="expenseDayChart"></div>
+    </div>
   </div>
 
   <div class="view" id="view-balances">
@@ -89,6 +115,58 @@
         <table class="ledger-table">
           <thead><tr><th>Person</th><th>Points</th><th>Spent</th><th>Owed (meals)</th><th>Net</th></tr></thead>
           <tbody id="balanceRows"><tr><td colspan="5" class="empty-state">Loading…</td></tr></tbody>
+        </table>
+      </div>
+    </div>
+  </div>
+
+  <div class="view" id="view-reports">
+    <div class="panel">
+      <div class="panel-head">
+        <h2 class="panel-title">Reports</h2>
+        <span class="panel-note">Daily, weekly &amp; monthly summaries</span>
+      </div>
+
+      <div class="report-toolbar no-print">
+        <div class="report-periods">
+          <button type="button" class="report-period-btn active" data-period="daily">Daily</button>
+          <button type="button" class="report-period-btn" data-period="weekly">Weekly</button>
+          <button type="button" class="report-period-btn" data-period="monthly">Monthly</button>
+        </div>
+        <div class="report-nav">
+          <button type="button" class="icon-btn" id="reportPrev" title="Previous period">
+            <svg viewBox="0 0 20 20" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M12 4.5 6.5 10l5.5 5.5" stroke-linecap="round" stroke-linejoin="round"/></svg>
+          </button>
+          <span class="report-label" id="reportLabel">—</span>
+          <button type="button" class="icon-btn" id="reportNext" title="Next period">
+            <svg viewBox="0 0 20 20" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.8"><path d="m8 4.5 5.5 5.5L8 15.5" stroke-linecap="round" stroke-linejoin="round"/></svg>
+          </button>
+          <button type="button" class="btn-secondary" id="reportToday">Today</button>
+        </div>
+        <div class="report-actions">
+          <button type="button" class="btn-secondary" id="reportExport">Export CSV</button>
+          <button type="button" class="btn-primary" id="reportPrint">Print</button>
+        </div>
+      </div>
+
+      <div class="admin-grid" id="reportStatGrid"></div>
+
+      <div class="report-cols">
+        <div class="chart-panel">
+          <h3 class="panel-title">Meal points by person</h3>
+          <div class="bar-chart" id="reportMealChart"></div>
+        </div>
+        <div class="chart-panel">
+          <h3 class="panel-title">Expenses by buyer</h3>
+          <div class="bar-chart" id="reportExpenseChart"></div>
+        </div>
+      </div>
+
+      <div class="report-table-head">Balances for this period</div>
+      <div style="overflow-x:auto;">
+        <table class="ledger-table">
+          <thead><tr><th>Person</th><th>Points</th><th>Spent</th><th>Owed (meals)</th><th>Net</th></tr></thead>
+          <tbody id="reportBalanceRows"><tr><td colspan="5" class="empty-state">Loading…</td></tr></tbody>
         </table>
       </div>
     </div>
@@ -123,6 +201,7 @@
       <div id="sessionList" style="padding: 8px 24px 20px;"></div>
     </div>
   </div>
+
 </div>
 
 <div class="toast" id="toast"></div>
