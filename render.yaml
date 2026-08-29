@@ -1,0 +1,63 @@
+# Render Blueprint — deploy MealTrack straight from GitHub.
+#
+# Usage:
+#   1. Create a free MongoDB Atlas cluster (mongodb.com/cloud/atlas) if
+#      you don't have one: New Project -> Build a Database -> M0 Free.
+#      Under Network Access, allow 0.0.0.0/0 (Render's outbound IPs
+#      aren't fixed on the free plan) or Render's specific egress IPs
+#      if you're on a paid Render plan with a static outbound IP.
+#      Under Database Access, create a user and copy the connection
+#      string (Connect -> Drivers) — it looks like:
+#        mongodb+srv://user:password@cluster0.xxxxx.mongodb.net
+#   2. Push this repo to GitHub.
+#   3. In the Render dashboard: New -> Blueprint -> connect the repo.
+#      Render reads this file automatically.
+#   4. Render will prompt you for the env vars marked `sync: false` below
+#      (the three PINs, plus MONGODB_URI) — set non-obvious PIN values,
+#      all different lengths/digits from each other. Never accept the
+#      .env.example defaults for a public deployment.
+#   5. Deploy. Your app will be live at https://<service-name>.onrender.com.
+#
+# Persistent storage note (this is the actual fix for "data disappears"):
+#   MealTrack stores everything in MongoDB Atlas. Render's free WEB
+#   SERVICE plan has an ephemeral filesystem — anything written to local
+#   disk is wiped on every deploy and periodic restart. Atlas is a
+#   separate managed database service with its own persistent storage,
+#   so restarts/redeploys of the app never touch the data at all. Unlike
+#   Render's own free Postgres tier (which expires after 30 days unless
+#   upgraded), Atlas's free M0 tier does not expire.
+
+services:
+  - type: web
+    name: mealtrack
+    runtime: python
+    plan: free
+    region: singapore          # closest Render region to Bangladesh; change if you prefer
+    branch: main
+    buildCommand: pip install -r requirements.txt
+    startCommand: gunicorn -w 2 -b 0.0.0.0:$PORT wsgi:app
+    healthCheckPath: /
+    autoDeploy: true
+    envVars:
+      - key: MEALTRACK_PIN
+        sync: false
+      - key: MEALTRACK_ADMIN_PIN
+        sync: false
+      - key: MEALTRACK_GUEST_PIN
+        sync: false
+      - key: MONGODB_URI
+        sync: false            # paste your Atlas connection string here in the Render dashboard
+      - key: MONGODB_DB_NAME
+        value: "mealtrack"     # database name within the cluster; created automatically on first write
+      - key: MEALTRACK_SESSION_MINUTES
+        value: "20"
+      - key: MEALTRACK_STEPUP_MINUTES
+        value: "5"
+      - key: MEALTRACK_RATE_LIMIT_MAX_ATTEMPTS
+        value: "8"
+      - key: MEALTRACK_RATE_LIMIT_WINDOW_MINUTES
+        value: "10"
+      - key: FLASK_DEBUG
+        value: "0"
+      - key: PYTHON_VERSION
+        value: "3.12.6"
