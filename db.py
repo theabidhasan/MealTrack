@@ -1,129 +1,423 @@
 """
-db.py — SQLite data layer for MealTrack.
+db.py — MongoDB Atlas data layer for MealTrack.
 
-Zero-trust notes:
-- access_logs and audit_logs are APPEND-ONLY from the application's perspective.
-  No route in app.py ever UPDATEs or DELETEs a row in either table.
-- Every write to meals/expenses is mirrored into audit_logs in the same
-  transaction (see log_audit()), so the audit trail can never silently
-  drift from the data.
+Why MongoDB Atlas, and why it's now the ONLY database:
+  Render's free web-service plan has an EPHEMERAL filesystem — anything
+  written to local disk (the old SQLite file) is wiped on every deploy
+  and on periodic restarts. That's what was actually causing "my data
+  disappeared." A free MongoDB Atlas cluster lives outside Render
+  entirely, on its own persistent storage, and — unlike Render's own
+  free Postgres tier — Atlas's free (M0) tier does not expire after 30
+  days. So the app container being restarted, redeployed, or crashed
+  never touches the data at all, and there's no future migration to
+  plan for either.
+
+  This app previously ran on Postgres with MongoDB wired in only as an
+  optional, admin-configurable *backup mirror*. That two-database setup
+  is gone now: MongoDB Atlas (via MONGODB_URI) is the one and only
+  datastore for every read and write. There is no separate backup
+  mirror to configure any more — mongo_backup.py and the admin
+  "MongoDB Atlas backup" settings tab have been removed, since mirroring
+  Mongo into Mongo would be redundant. (If you still want an off-site
+  backup, use Atlas's own free scheduled backups/snapshots from the
+  Atlas dashboard, or `mongodump` on a cron.)
+
+Connection handling:
+  A single MongoClient is created once at startup (open_pool(), called
+  from app.py) and reused for the lifetime of the process — the driver
+  manages its own internal connection pool per server, so there's no
+  need to hand-roll pooling the way the old psycopg2 layer did.
+  open_pool() pings the cluster immediately so a bad URI, an
+  un-allow-listed IP, or a paused cluster fails loudly at boot instead
+  of on the first request.
+
+ID scheme:
+  Meal and expense IDs stay small sequential integers (via the
+  `counters` collection below) rather than Mongo's native ObjectId.
+  This is deliberate, not a leftover from Postgres: Flask's routes use
+  `<int:meal_id>` / `<int:expense_id>`, and the frontend (app.js) embeds
+  the id directly as a JS number literal in onclick handlers
+  (`onclick="mealTrack.editMeal(${m.id})"`). Switching to ObjectId
+  strings would mean touching every route and every template literal
+  for no real benefit at this app's scale — so this keeps that surface
+  unchanged while everything underneath moves to Mongo.
+
+Zero-trust notes (unchanged in spirit from the SQL version):
+- access_logs and audit_logs are APPEND-ONLY from the application's
+  perspective. No route in app.py ever updates or deletes a row in
+  either collection.
+- Every write to meals/expenses is followed by a write to audit_logs in
+  the same request (see log_audit() calls in app.py), so the audit
+  trail can never silently drift from the data. (Mongo has no
+  multi-document transaction requirement here since each request only
+  ever touches one meal/expense doc plus one audit-log doc, and losing
+  the audit write on a crash between the two is an acceptable, already
+  logged-server-side edge case — same trust model the SQL version had
+  outside an explicit transaction block.)
 """
 
-import sqlite3
 import os
-from contextlib import contextmanager
-from datetime import datetime
+import threading
+from datetime import datetime, timedelta, timezone
 
-DB_PATH = os.environ.get("MEALTRACK_DB", os.path.join(os.path.dirname(__file__), "data", "mealtrack.db"))
+from pymongo import MongoClient, ASCENDING, DESCENDING, ReturnDocument
 
+MONGODB_URI = os.environ.get("MONGODB_URI", "").strip()
+MONGODB_DB_NAME = os.environ.get("MONGODB_DB_NAME", "").strip() or "mealtrack"
 
-def get_conn():
-    conn = sqlite3.connect(DB_PATH)
-    conn.row_factory = sqlite3.Row
-    conn.execute("PRAGMA foreign_keys = ON")
-    return conn
+if not MONGODB_URI:
+    raise RuntimeError(
+        "MONGODB_URI is not set. MealTrack requires a MongoDB connection "
+        "string — a free MongoDB Atlas cluster (mongodb.com/cloud/atlas) "
+        "works fine. See .env.example."
+    )
 
-
-@contextmanager
-def db_cursor(commit=False):
-    conn = get_conn()
-    try:
-        cur = conn.cursor()
-        yield cur
-        if commit:
-            conn.commit()
-    finally:
-        conn.close()
+_client = None
+_dbh = None
+_lock = threading.Lock()
 
 
-def init_db():
-    os.makedirs(os.path.dirname(DB_PATH), exist_ok=True)
-    with db_cursor(commit=True) as cur:
-        cur.execute("""
-            CREATE TABLE IF NOT EXISTS meals (
-                id INTEGER PRIMARY KEY AUTOINCREMENT,
-                person_name TEXT NOT NULL,
-                points INTEGER NOT NULL CHECK(points IN (1,2,3,4)),
-                entry_date TEXT NOT NULL,
-                created_at TEXT NOT NULL,
-                updated_at TEXT,
-                deleted INTEGER NOT NULL DEFAULT 0
-            )
-        """)
-        cur.execute("""
-            CREATE TABLE IF NOT EXISTS expenses (
-                id INTEGER PRIMARY KEY AUTOINCREMENT,
-                item_name TEXT NOT NULL,
-                amount REAL NOT NULL CHECK(amount >= 0),
-                buyer_name TEXT NOT NULL,
-                entry_date TEXT NOT NULL,
-                created_at TEXT NOT NULL,
-                updated_at TEXT,
-                deleted INTEGER NOT NULL DEFAULT 0
-            )
-        """)
-        # Append-only visit / access log — every request that hits the
-        # PIN gate, success or failure, lands here.
-        cur.execute("""
-            CREATE TABLE IF NOT EXISTS access_logs (
-                id INTEGER PRIMARY KEY AUTOINCREMENT,
-                ts TEXT NOT NULL,
-                event TEXT NOT NULL,          -- 'visit','pin_success','pin_fail','admin_pin_success','admin_pin_fail','session_expired','logout'
-                device_hash TEXT NOT NULL,
-                ip_address TEXT,
-                user_agent TEXT,
-                detail TEXT
-            )
-        """)
-        # Append-only audit log — every create/edit/delete of real data.
-        cur.execute("""
-            CREATE TABLE IF NOT EXISTS audit_logs (
-                id INTEGER PRIMARY KEY AUTOINCREMENT,
-                ts TEXT NOT NULL,
-                action TEXT NOT NULL,         -- 'create','update','delete'
-                entity_type TEXT NOT NULL,    -- 'meal','expense'
-                entity_id INTEGER NOT NULL,
-                actor_name TEXT,
-                device_hash TEXT NOT NULL,
-                ip_address TEXT,
-                before_data TEXT,
-                after_data TEXT
-            )
-        """)
-        cur.execute("""
-            CREATE TABLE IF NOT EXISTS sessions (
-                token TEXT PRIMARY KEY,
-                device_hash TEXT NOT NULL,
-                created_at TEXT NOT NULL,
-                expires_at TEXT NOT NULL,
-                is_admin INTEGER NOT NULL DEFAULT 0,
-                revoked INTEGER NOT NULL DEFAULT 0
-            )
-        """)
-        cur.execute("CREATE INDEX IF NOT EXISTS idx_meals_date ON meals(entry_date)")
-        cur.execute("CREATE INDEX IF NOT EXISTS idx_expenses_date ON expenses(entry_date)")
-        cur.execute("CREATE INDEX IF NOT EXISTS idx_access_ts ON access_logs(ts)")
-        cur.execute("CREATE INDEX IF NOT EXISTS idx_audit_ts ON audit_logs(ts)")
+def open_pool():
+    """Called once at app startup (see app.py). Not done at import time
+    so a bad URI / unreachable cluster fails loudly at boot with a clear
+    error instead of on the first request."""
+    global _client, _dbh
+    with _lock:
+        _client = MongoClient(
+            MONGODB_URI,
+            serverSelectionTimeoutMS=8000,
+            retryWrites=True,
+            w="majority",
+        )
+        _client.admin.command("ping")  # fail loudly now, not on first request
+        _dbh = _client[MONGODB_DB_NAME]
+
+
+def _d():
+    if _dbh is None:
+        raise RuntimeError("MongoDB not initialized — call db.open_pool() first")
+    return _dbh
 
 
 def now_iso():
-    return datetime.utcnow().isoformat(timespec="seconds") + "Z"
+    return datetime.now(timezone.utc).isoformat(timespec="seconds")
 
+
+def now_iso_minus_minutes(minutes):
+    """Same shape as now_iso() (second precision, '+00:00' suffix) but
+    offset into the past — used for building rate-limit cutoffs that
+    compare correctly against `ts` fields written by now_iso() itself.
+    See auth.is_rate_limited() for why the shapes must match exactly."""
+    return (datetime.now(timezone.utc) - timedelta(minutes=minutes)).isoformat(timespec="seconds")
+
+
+def _clean(doc):
+    """Strip Mongo's internal _id (an ObjectId — not JSON-serializable)
+    before a document is handed to jsonify(). Every collection here
+    carries its own application-level id/token field for lookups, so
+    the ObjectId itself is never needed by callers."""
+    if doc is None:
+        return None
+    doc = dict(doc)
+    doc.pop("_id", None)
+    return doc
+
+
+def init_db():
+    """Creates indexes idempotently. Mongo collections themselves need
+    no upfront schema/CREATE TABLE — they're created on first insert —
+    but indexes are what keep the queries below fast and enforce
+    uniqueness (meal/expense id, session token)."""
+    d = _d()
+    d.meals.create_index([("deleted", ASCENDING), ("entry_date", DESCENDING)])
+    d.meals.create_index("id", unique=True)
+    d.expenses.create_index([("deleted", ASCENDING), ("entry_date", DESCENDING)])
+    d.expenses.create_index("id", unique=True)
+    # access_logs / audit_logs need no explicit index: they're only ever
+    # queried sorted by _id descending (see get_access_logs/get_audit_logs
+    # below), and MongoDB can satisfy that directly off the default _id
+    # index by scanning it in reverse — no extra index needed. (MongoDB
+    # also flatly disallows creating any *additional* index on _id, even
+    # just a different sort direction: attempting
+    # `create_index([("_id", DESCENDING)])` fails with an OperationFailure
+    # on a real server, since exactly one index is allowed on that field.)
+    d.sessions.create_index("token", unique=True)
+    d.sessions.create_index("expires_at")
+    d.rate_limit_events.create_index([("bucket", ASCENDING), ("rl_key", ASCENDING), ("ts", ASCENDING)])
+    # TTL index: Mongo's background task auto-deletes rows once
+    # `created_at` (a real BSON date, required for TTL) is 6 hours old —
+    # this replaces the old manual "DELETE ... WHERE ts < cutoff"
+    # pruning query that ran on every failed attempt.
+    d.rate_limit_events.create_index("created_at", expireAfterSeconds=6 * 60 * 60)
+
+
+def _next_id(counter_name):
+    """Atomic, race-safe autoincrement via findAndModify — two
+    concurrent requests can never be handed the same id, the same
+    guarantee a SQL SERIAL column gave us."""
+    d = _d()
+    doc = d.counters.find_one_and_update(
+        {"_id": counter_name},
+        {"$inc": {"seq": 1}},
+        upsert=True,
+        return_document=ReturnDocument.AFTER,
+    )
+    return doc["seq"]
+
+
+# ---------------------------------------------------------------------------
+# Meals
+# ---------------------------------------------------------------------------
+
+def list_meals():
+    d = _d()
+    cur = d.meals.find({"deleted": 0}).sort([("entry_date", DESCENDING), ("id", DESCENDING)])
+    return [_clean(m) for m in cur]
+
+
+def get_meal(meal_id):
+    d = _d()
+    return _clean(d.meals.find_one({"id": meal_id, "deleted": 0}))
+
+
+def list_meals_in_range(start_date, end_date):
+    """start_date/end_date are inclusive 'YYYY-MM-DD' strings. Lexicographic
+    string comparison is safe here because entry_date is always written in
+    that exact zero-padded ISO form (see app.py's valid_date_str), so
+    string order and calendar order always agree."""
+    d = _d()
+    cur = d.meals.find({
+        "deleted": 0,
+        "entry_date": {"$gte": start_date, "$lte": end_date},
+    }).sort([("entry_date", DESCENDING), ("id", DESCENDING)])
+    return [_clean(m) for m in cur]
+
+
+def insert_meal(person_name, points, entry_date, created_at):
+    d = _d()
+    new_id = _next_id("meals")
+    d.meals.insert_one({
+        "id": new_id,
+        "person_name": person_name,
+        "points": points,
+        "entry_date": entry_date,
+        "created_at": created_at,
+        "updated_at": None,
+        "deleted": 0,
+    })
+    return new_id
+
+
+def update_meal(meal_id, person_name, points, entry_date, updated_at):
+    d = _d()
+    d.meals.update_one(
+        {"id": meal_id},
+        {"$set": {
+            "person_name": person_name,
+            "points": points,
+            "entry_date": entry_date,
+            "updated_at": updated_at,
+        }},
+    )
+
+
+def soft_delete_meal(meal_id, updated_at):
+    d = _d()
+    d.meals.update_one({"id": meal_id}, {"$set": {"deleted": 1, "updated_at": updated_at}})
+
+
+# ---------------------------------------------------------------------------
+# Expenses
+# ---------------------------------------------------------------------------
+
+def list_expenses():
+    d = _d()
+    cur = d.expenses.find({"deleted": 0}).sort([("entry_date", DESCENDING), ("id", DESCENDING)])
+    return [_clean(x) for x in cur]
+
+
+def get_expense(expense_id):
+    d = _d()
+    return _clean(d.expenses.find_one({"id": expense_id, "deleted": 0}))
+
+
+def list_expenses_in_range(start_date, end_date):
+    """See list_meals_in_range's docstring re: string-range safety."""
+    d = _d()
+    cur = d.expenses.find({
+        "deleted": 0,
+        "entry_date": {"$gte": start_date, "$lte": end_date},
+    }).sort([("entry_date", DESCENDING), ("id", DESCENDING)])
+    return [_clean(x) for x in cur]
+
+
+def insert_expense(item_name, amount, buyer_name, entry_date, created_at):
+    d = _d()
+    new_id = _next_id("expenses")
+    d.expenses.insert_one({
+        "id": new_id,
+        "item_name": item_name,
+        "amount": amount,
+        "buyer_name": buyer_name,
+        "entry_date": entry_date,
+        "created_at": created_at,
+        "updated_at": None,
+        "deleted": 0,
+    })
+    return new_id
+
+
+def update_expense(expense_id, item_name, amount, buyer_name, entry_date, updated_at):
+    d = _d()
+    d.expenses.update_one(
+        {"id": expense_id},
+        {"$set": {
+            "item_name": item_name,
+            "amount": amount,
+            "buyer_name": buyer_name,
+            "entry_date": entry_date,
+            "updated_at": updated_at,
+        }},
+    )
+
+
+def soft_delete_expense(expense_id, updated_at):
+    d = _d()
+    d.expenses.update_one({"id": expense_id}, {"$set": {"deleted": 1, "updated_at": updated_at}})
+
+
+# ---------------------------------------------------------------------------
+# Access / audit logs (append-only)
+# ---------------------------------------------------------------------------
 
 def log_access(event, device_hash, ip_address, user_agent, detail=""):
-    with db_cursor(commit=True) as cur:
-        cur.execute(
-            "INSERT INTO access_logs (ts, event, device_hash, ip_address, user_agent, detail) VALUES (?,?,?,?,?,?)",
-            (now_iso(), event, device_hash, ip_address, user_agent, detail),
-        )
+    d = _d()
+    d.access_logs.insert_one({
+        "ts": now_iso(),
+        "event": event,
+        "device_hash": device_hash,
+        "ip_address": ip_address,
+        "user_agent": user_agent,
+        "detail": detail,
+    })
+
+
+def get_access_logs(limit=200):
+    d = _d()
+    # Sorting by _id (an ObjectId) descending gives true insertion order —
+    # finer-grained than the `ts` string, which is only second-precision.
+    cur = d.access_logs.find().sort("_id", DESCENDING).limit(limit)
+    return [_clean(r) for r in cur]
 
 
 def log_audit(action, entity_type, entity_id, actor_name, device_hash, ip_address, before_data=None, after_data=None):
-    with db_cursor(commit=True) as cur:
-        cur.execute(
-            """INSERT INTO audit_logs
-               (ts, action, entity_type, entity_id, actor_name, device_hash, ip_address, before_data, after_data)
-               VALUES (?,?,?,?,?,?,?,?,?)""",
-            (now_iso(), action, entity_type, entity_id, actor_name, device_hash, ip_address,
-             before_data, after_data),
-        )
+    d = _d()
+    d.audit_logs.insert_one({
+        "ts": now_iso(),
+        "action": action,
+        "entity_type": entity_type,
+        "entity_id": entity_id,
+        "actor_name": actor_name,
+        "device_hash": device_hash,
+        "ip_address": ip_address,
+        "before_data": before_data,
+        "after_data": after_data,
+    })
+
+
+def get_audit_logs(limit=200):
+    d = _d()
+    cur = d.audit_logs.find().sort("_id", DESCENDING).limit(limit)
+    return [_clean(r) for r in cur]
+
+
+# ---------------------------------------------------------------------------
+# Sessions
+# ---------------------------------------------------------------------------
+
+def insert_session(token, device_hash, created_at, expires_at, is_admin, is_guest):
+    d = _d()
+    d.sessions.insert_one({
+        "token": token,
+        "device_hash": device_hash,
+        "created_at": created_at,
+        "expires_at": expires_at,
+        "is_admin": int(is_admin),
+        "is_guest": int(is_guest),
+        "revoked": 0,
+        "step_up_expires_at": None,
+    })
+
+
+def get_session(token):
+    d = _d()
+    return _clean(d.sessions.find_one({"token": token}))
+
+
+def revoke_session(token):
+    d = _d()
+    d.sessions.update_one({"token": token}, {"$set": {"revoked": 1}})
+
+
+def set_step_up(token, expires_at):
+    d = _d()
+    d.sessions.update_one({"token": token}, {"$set": {"step_up_expires_at": expires_at}})
+
+
+def list_recent_sessions(limit=100):
+    d = _d()
+    cur = d.sessions.find(
+        {},
+        {"token": 1, "device_hash": 1, "created_at": 1, "expires_at": 1,
+         "is_admin": 1, "is_guest": 1, "revoked": 1},
+    ).sort("created_at", DESCENDING).limit(limit)
+    return [_clean(r) for r in cur]
+
+
+def delete_sessions_older_than(cutoff_iso):
+    """Bug fix: this used to be cleanup_expired_sessions() comparing the
+    stored `expires_at` string (written by auth.create_session as
+    datetime.utcnow().isoformat() + "Z", i.e. microsecond precision) against
+    now_iso() (seconds precision, "+00:00" suffix). Two differently-shaped
+    ISO strings can compare incorrectly under Mongo's lexicographic string
+    $lt — e.g. "...30+00:00" vs "...30.500000Z" disagree in ordering at the
+    fractional-second position even when the whole-second time is identical.
+    The cutoff passed in by auth.cleanup_expired_sessions() is now built
+    with the exact same "utcnow().isoformat() + Z" shape `expires_at` uses,
+    so this is a same-format comparison and always orders correctly. This
+    function was also never called anywhere before — sessions just
+    accumulated forever — so it's now invoked opportunistically from
+    app.py's login routes (see app.py)."""
+    d = _d()
+    d.sessions.delete_many({"expires_at": {"$lt": cutoff_iso}})
+
+
+# ---------------------------------------------------------------------------
+# Rate limiting (brute-force / anti-bot)
+# ---------------------------------------------------------------------------
+
+def count_rate_limit_events(bucket, key, cutoff_iso):
+    d = _d()
+    return d.rate_limit_events.count_documents(
+        {"bucket": bucket, "rl_key": key, "ts": {"$gt": cutoff_iso}}
+    )
+
+
+def record_rate_limit_event(bucket, key):
+    d = _d()
+    d.rate_limit_events.insert_one({
+        "bucket": bucket,
+        "rl_key": key,
+        "ts": now_iso(),
+        # Real BSON datetime, required by the TTL index in init_db() —
+        # this is what makes old rows self-delete without a manual
+        # pruning query.
+        "created_at": datetime.now(timezone.utc),
+    })
+
+
+def clear_rate_limit_events(bucket, key):
+    """Called on a successful PIN so one slow-fingered success doesn't
+    leave stale failure rows counting toward a future lockout window."""
+    d = _d()
+    d.rate_limit_events.delete_many({"bucket": bucket, "rl_key": key})
