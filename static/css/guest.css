@@ -1,0 +1,27 @@
+/* ==========================================================================
+   MealTrack — Guest-only overrides
+   Guest reads as the "informational" surface: ember/gold accent instead of
+   crimson, reinforcing at a glance that this is look-but-don't-touch.
+   Builds on style.css + dashboard.css.
+   ========================================================================== */
+
+.guest-shell .tab.active { color: var(--ember-bright); border-color: var(--ember-bright); }
+.guest-shell .gate-eyebrow { color: var(--ember-bright); }
+
+.readonly-banner {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  background: var(--ember-dim);
+  border: 1px solid rgba(217,165,82,0.3);
+  border-radius: var(--radius-sm);
+  padding: 10px 16px;
+  font-size: 12.5px;
+  color: var(--ember-bright);
+  margin-bottom: 18px;
+}
+
+/* No row-actions column exists on guest tables, so the trailing header
+   cell is simply narrower — keep numeric alignment tidy without it. */
+.guest-shell .ledger-table th:last-child,
+.guest-shell .ledger-table td:last-child { width: 1%; }

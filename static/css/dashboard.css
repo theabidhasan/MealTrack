@@ -1,0 +1,149 @@
+/* ==========================================================================
+   MealTrack — Dashboard components
+   Shared by admin.html (full console) and guest.html (read-only view).
+   Builds on style.css tokens.
+   ========================================================================== */
+
+.admin-topbar .brand-tag { color: var(--rust-bright); }
+.guest-topbar .brand-tag { color: var(--ember); }
+
+.zt-banner {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  background: var(--obsidian-2);
+  border: 1px solid var(--hairline);
+  border-left: 3px solid var(--ok);
+  border-radius: var(--radius-sm);
+  padding: 12px 16px;
+  font-size: 12.5px;
+  color: var(--ink-700);
+  margin-bottom: 20px;
+  line-height: 1.5;
+}
+.zt-banner.readonly { border-left-color: var(--ember); }
+
+.status-dot {
+  width: 8px; height: 8px;
+  border-radius: 50%;
+  background: var(--ok);
+  flex: none;
+  box-shadow: 0 0 0 0 var(--ok-dim);
+  animation: pulse 2.2s var(--ease) infinite;
+}
+.readonly .status-dot { background: var(--ember); box-shadow: 0 0 0 0 var(--ember-dim); }
+@keyframes pulse {
+  0%   { box-shadow: 0 0 0 0 rgba(76,122,79,0.45); }
+  70%  { box-shadow: 0 0 0 8px rgba(76,122,79,0); }
+  100% { box-shadow: 0 0 0 0 rgba(76,122,79,0); }
+}
+
+.admin-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(180px, 1fr));
+  gap: 14px;
+  margin-bottom: 20px;
+}
+.stat-card {
+  background: linear-gradient(180deg, var(--obsidian-2), var(--obsidian));
+  border: 1px solid var(--hairline);
+  border-radius: var(--radius);
+  padding: 18px 18px 16px;
+  transition: transform 0.15s var(--ease), border-color 0.15s var(--ease);
+}
+.stat-card:hover { transform: translateY(-2px); border-color: var(--hairline-2); }
+.stat-label {
+  font-size: 11px;
+  text-transform: uppercase;
+  letter-spacing: 0.06em;
+  color: var(--ink-500);
+  margin-bottom: 8px;
+}
+.stat-value {
+  font-family: var(--font-mono);
+  font-size: 26px;
+  color: var(--ember-bright);
+  line-height: 1.1;
+}
+.stat-sub { font-size: 12px; color: var(--ink-700); margin-top: 6px; }
+
+.chart-panel .panel-title { margin-bottom: 4px; }
+
+.bar-chart { display: flex; flex-direction: column; gap: 12px; margin-top: 12px; }
+.bar-row { display: grid; grid-template-columns: 100px 1fr 70px; align-items: center; gap: 10px; }
+.bar-name { font-size: 13px; color: var(--ink); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.bar-track {
+  height: 10px;
+  background: rgba(246,243,234,0.05);
+  border-radius: 999px;
+  overflow: hidden;
+}
+.bar-fill {
+  height: 100%;
+  background: linear-gradient(90deg, var(--rust), var(--ember));
+  border-radius: 999px;
+  width: 0;
+  animation: growBar 0.7s var(--ease) forwards;
+}
+@keyframes growBar { from { width: 0 !important; } }
+.bar-value { font-family: var(--font-mono); font-size: 12.5px; color: var(--ink-700); text-align: right; }
+
+@media (max-width: 560px) {
+  .bar-row { grid-template-columns: 72px 1fr 56px; gap: 8px; }
+}
+
+/* ---- Trend (line) chart, rendered as inline SVG by JS ---- */
+.trend-chart-wrap { margin-top: 14px; }
+.trend-svg { width: 100%; height: auto; display: block; overflow: visible; }
+.trend-svg .grid-line { stroke: var(--hairline); stroke-width: 1; }
+.trend-svg .trend-line { fill: none; stroke-width: 2.5; stroke-linejoin: round; stroke-linecap: round; }
+.trend-svg .trend-line.meals { stroke: var(--ember); }
+.trend-svg .trend-line.expenses { stroke: var(--rust-bright); }
+.trend-svg .trend-area { opacity: 0.12; }
+.trend-svg .trend-dot { fill: var(--obsidian); stroke-width: 2; }
+.trend-legend { display: flex; gap: 18px; margin-top: 10px; font-size: 12px; color: var(--ink-700); }
+.trend-legend span { display: inline-flex; align-items: center; gap: 6px; }
+.trend-legend .swatch { width: 10px; height: 3px; border-radius: 2px; display: inline-block; }
+.trend-legend .swatch.meals { background: var(--ember); }
+.trend-legend .swatch.expenses { background: var(--rust-bright); }
+
+/* ==========================================================================
+   Log rows (access / audit) — used by admin.css context, kept here since
+   guest currently has no logs, but structure is shared for consistency.
+   ========================================================================== */
+
+.log-row {
+  display: grid;
+  grid-template-columns: 130px 110px 1fr 120px;
+  align-items: center;
+  gap: 10px;
+  padding: 9px 4px;
+  border-bottom: 1px solid var(--hairline);
+  font-size: 12.5px;
+}
+.log-row.audit-row { grid-template-columns: 130px 90px 1fr 2fr 110px; }
+.log-row:last-child { border-bottom: none; }
+
+.event-tag {
+  font-family: var(--font-mono);
+  font-size: 11px;
+  padding: 3px 9px;
+  border-radius: 999px;
+  text-align: center;
+  text-transform: lowercase;
+  letter-spacing: 0.02em;
+}
+.event-tag.ok { background: var(--ok-dim); color: var(--ok-bright); }
+.event-tag.fail { background: var(--fail-dim); color: var(--rust-bright); }
+.event-tag.warn { background: var(--warn-dim); color: var(--ember-bright); }
+.event-tag.neutral { background: rgba(246,243,234,0.06); color: var(--ink-700); }
+
+.device-hash { font-family: var(--font-mono); font-size: 11px; color: var(--ink-500); }
+
+.diff-view { font-family: var(--font-mono); font-size: 11.5px; overflow-x: auto; white-space: nowrap; }
+.diff-before { color: var(--rust-bright); }
+.diff-after { color: var(--ok-bright); }
+
+@media (max-width: 720px) {
+  .log-row, .log-row.audit-row { grid-template-columns: 1fr; gap: 4px; padding: 12px 8px; }
+}
