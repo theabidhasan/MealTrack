@@ -126,9 +126,19 @@
    * edit/delete required reaching for the mouse even for someone who'd
    * typed the PIN with a keyboard moments earlier.
    */
-  function wireKeypad(keypadEl, dotsEl, maxLen, onComplete, isActive) {
+  function wireKeypad(keypadEl, dotsEl, maxLen, onComplete, isActive, hiddenInputEl) {
     let buffer = '';
-    function update() { renderPinDots(buffer, dotsEl); }
+    function update() {
+      renderPinDots(buffer, dotsEl);
+      // Bug fix: hiddenInputEl (the invisible <input inputmode="numeric">
+      // in the markup) used to exist only to summon a phone's numeric
+      // keyboard on focus, but nothing ever read back what was typed
+      // into it — so on mobile, tapping it opened a keyboard that did
+      // nothing at all, and only the on-screen keypad buttons worked.
+      // Keeping its value mirrored to the buffer (and vice versa, via
+      // the 'input' listener below) makes real keyboard input work too.
+      if (hiddenInputEl) hiddenInputEl.value = buffer;
+    }
     function push(digit) {
       if (buffer.length >= maxLen) return;
       buffer += digit;
@@ -136,6 +146,7 @@
       if (buffer.length === maxLen) {
         const pin = buffer;
         buffer = '';
+        update();
         onComplete(pin);
       }
     }
@@ -158,13 +169,35 @@
       else if (e.key === 'Escape') clear();
     });
 
-    return { reset: clear };
+    if (hiddenInputEl) {
+      // Digits-only, capped at maxLen, driven entirely by whatever the
+      // OS keyboard actually produced (handles typing, backspace, and
+      // paste in one place, since virtual keyboards on iOS/Android are
+      // unreliable to intercept via keydown the way a physical one is).
+      hiddenInputEl.addEventListener('input', () => {
+        const digits = hiddenInputEl.value.replace(/[^0-9]/g, '').slice(0, maxLen);
+        buffer = digits;
+        if (hiddenInputEl.value !== digits) hiddenInputEl.value = digits;
+        renderPinDots(buffer, dotsEl);
+        if (buffer.length === maxLen) {
+          const pin = buffer;
+          buffer = '';
+          hiddenInputEl.value = '';
+          onComplete(pin);
+        }
+      });
+    }
+
+    return {
+      reset: clear,
+      focusHidden: () => { if (hiddenInputEl) hiddenInputEl.focus(); },
+    };
   }
 
-  wireKeypad($('#keypad'), pinDots, 6, (pin) => {
+  const mainKeypadCtl = wireKeypad($('#keypad'), pinDots, 6, (pin) => {
     gateError.textContent = '';
     submitPin(pin);
-  }, () => gate.style.display !== 'none');
+  }, () => gate.style.display !== 'none', $('#pinInput'));
 
   // ---------------- Step-up modal ----------------
 
@@ -201,6 +234,57 @@
       shakeError(stepUpDots, stepUpError, 'Connection error.');
     }
   }, () => stepUpModal.classList.contains('active'));
+
+  // ---------------- Confirm-name modal ----------------
+  // Every edit or delete must be attributed to a real, typed-in name —
+  // it's no longer inferred from the row's own buyer/person field, since
+  // that just records whoever happened to be listed on the entry, not
+  // who's actually sitting at the keyboard making the change right now.
+  const actorModal = $('#actorModal');
+  const actorNameInput = $('#actorNameInput');
+  const actorModalError = $('#actorModalError');
+  let actorPendingConfirm = null;
+  let actorPendingCancel = null;
+
+  function requireActorName(purpose, onConfirm, onCancel) {
+    actorPendingConfirm = onConfirm;
+    actorPendingCancel = onCancel || null;
+    $('#actorModalSub').textContent = `Type your name to ${purpose}.`;
+    actorNameInput.value = '';
+    actorModalError.textContent = '';
+    actorModal.classList.add('active');
+    setTimeout(() => actorNameInput.focus(), 30);
+  }
+
+  function closeActorModal() {
+    actorModal.classList.remove('active');
+    actorPendingConfirm = null;
+  }
+
+  $('#actorCancel').addEventListener('click', () => {
+    const onCancel = actorPendingCancel;
+    actorPendingCancel = null;
+    closeActorModal();
+    if (onCancel) onCancel();
+  });
+
+  function submitActorName() {
+    const name = actorNameInput.value.trim();
+    if (!name) {
+      actorModalError.textContent = 'Enter your name to continue.';
+      actorNameInput.focus();
+      return;
+    }
+    const onConfirm = actorPendingConfirm;
+    actorPendingConfirm = null;
+    closeActorModal();
+    if (onConfirm) onConfirm(name);
+  }
+
+  $('#actorConfirm').addEventListener('click', submitActorName);
+  actorNameInput.addEventListener('keydown', (e) => {
+    if (e.key === 'Enter') { e.preventDefault(); submitActorName(); }
+  });
 
   function requireStepUp(action, onCancel) {
     state.pendingAction = action;
@@ -239,6 +323,11 @@
     sessionStorage.removeItem('mt_token');
     sessionStorage.removeItem('mt_expires_at');
     if (message) gateError.textContent = message;
+    // Best-effort: re-summon the mobile numeric keyboard now that the
+    // gate is visible again. Some browsers ignore focus() outside a
+    // direct user gesture and simply no-op — harmless either way, and
+    // the on-screen keypad still works regardless.
+    try { mainKeypadCtl.focusHidden(); } catch (e) {}
   }
 
   let timerInterval = null;
@@ -459,10 +548,16 @@
   });
 
   function deleteMeal(id) {
-    requireStepUp(async () => {
-      const data = await apiFetch(`/api/meals/${id}`, { method: 'DELETE' });
-      if (data.ok) { showToast('Entry deleted'); loadMeals(); }
-      else showToast(data.error || 'Delete failed', true);
+    requireActorName('delete this entry', (actorName) => {
+      requireStepUp(async () => {
+        const data = await apiFetch(`/api/meals/${id}`, {
+          method: 'DELETE',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ actor_name: actorName }),
+        });
+        if (data.ok) { showToast('Entry deleted'); loadMeals(); }
+        else showToast(data.error || 'Delete failed', true);
+      });
     });
   }
 
@@ -476,14 +571,16 @@
         { key: 'points', label: 'Points', value: meal.points, type: 'points' },
         { key: 'entry_date', label: 'Date', value: meal.entry_date, type: 'date' },
       ],
-      onSave: (values) => requireStepUp(async () => {
-        const data = await apiFetch(`/api/meals/${id}`, {
-          method: 'PUT',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify(Object.assign({ actor_name: values.person_name }, values)),
+      onSave: (values) => requireActorName('save this edit', (actorName) => {
+        requireStepUp(async () => {
+          const data = await apiFetch(`/api/meals/${id}`, {
+            method: 'PUT',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify(Object.assign({ actor_name: actorName }, values)),
+          });
+          if (data.ok) { showToast('Entry updated'); loadMeals(); closeEditModal(); }
+          else showToast(data.error || 'Update failed', true);
         });
-        if (data.ok) { showToast('Entry updated'); loadMeals(); closeEditModal(); }
-        else showToast(data.error || 'Update failed', true);
       }),
     });
   }
@@ -577,10 +674,16 @@
   });
 
   function deleteExpense(id) {
-    requireStepUp(async () => {
-      const data = await apiFetch(`/api/expenses/${id}`, { method: 'DELETE' });
-      if (data.ok) { showToast('Entry deleted'); loadExpenses(); }
-      else showToast(data.error || 'Delete failed', true);
+    requireActorName('delete this entry', (actorName) => {
+      requireStepUp(async () => {
+        const data = await apiFetch(`/api/expenses/${id}`, {
+          method: 'DELETE',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ actor_name: actorName }),
+        });
+        if (data.ok) { showToast('Entry deleted'); loadExpenses(); }
+        else showToast(data.error || 'Delete failed', true);
+      });
     });
   }
 
@@ -595,14 +698,16 @@
         { key: 'buyer_name', label: 'Buyer', value: exp.buyer_name, type: 'text' },
         { key: 'entry_date', label: 'Date', value: exp.entry_date, type: 'date' },
       ],
-      onSave: (values) => requireStepUp(async () => {
-        const data = await apiFetch(`/api/expenses/${id}`, {
-          method: 'PUT',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify(Object.assign({ actor_name: values.buyer_name }, values)),
+      onSave: (values) => requireActorName('save this edit', (actorName) => {
+        requireStepUp(async () => {
+          const data = await apiFetch(`/api/expenses/${id}`, {
+            method: 'PUT',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify(Object.assign({ actor_name: actorName }, values)),
+          });
+          if (data.ok) { showToast('Entry updated'); loadExpenses(); closeEditModal(); }
+          else showToast(data.error || 'Update failed', true);
         });
-        if (data.ok) { showToast('Entry updated'); loadExpenses(); closeEditModal(); }
-        else showToast(data.error || 'Update failed', true);
       }),
     });
   }
@@ -804,7 +909,7 @@
       <div class="report-table-head">Expense entries</div>
       <div style="overflow-x:auto;">
         <table class="ledger-table">
-          <thead><tr><th>Date</th><th>Item</th><th>Amount</th><th>Buyer</th></tr></thead>
+          <thead><tr><th>Date</th><th>Item</th><th class="num">Amount</th><th>Buyer</th></tr></thead>
           <tbody>${data.expenses.length ? data.expenses.map((x) => `
             <tr><td class="date-cell" data-label="Date">${escapeHtml(x.entry_date)}</td><td data-label="Item">${escapeHtml(x.item_name)}</td><td class="num" data-label="Amount">${x.amount.toFixed(2)}</td><td data-label="Buyer">${escapeHtml(x.buyer_name)}</td></tr>
           `).join('') : '<tr><td colspan="4" class="empty-state">No expense entries in this period.</td></tr>'}</tbody>
@@ -884,6 +989,7 @@
     } else {
       sessionStorage.removeItem('mt_token');
       sessionStorage.removeItem('mt_expires_at');
+      try { mainKeypadCtl.focusHidden(); } catch (e) {}
     }
   })();
 })();
