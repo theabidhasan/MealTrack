@@ -3,6 +3,13 @@
 <head>
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
+<meta name="color-scheme" content="dark light">
+<script>
+  try {
+    var t = localStorage.getItem('mt-theme');
+    if (t === 'light' || t === 'dark') document.documentElement.setAttribute('data-theme', t);
+  } catch (e) {}
+</script>
 <title>MealTrack Admin — Security &amp; Analytics</title>
 <link rel="stylesheet" href="{{ url_for('static', filename='css/style.css') }}">
 <link rel="stylesheet" href="{{ url_for('static', filename='css/dashboard.css') }}">
@@ -52,11 +59,15 @@
       </span>
       <span class="brand-text">
         <span class="brand-mark">MealTrack</span>
-        <span class="brand-tag" style="color:#e8a87c;">Security Console</span>
+        <span class="brand-tag">Security Console</span>
       </span>
     </div>
     <div class="session-chip">
       <span class="session-timer" id="sessionTimer">20:00</span>
+      <button class="theme-toggle" id="themeToggle" type="button" aria-label="Toggle light/dark appearance">
+        <svg class="icon-sun" viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"><circle cx="12" cy="12" r="4.2"/><path d="M12 2.5v2.4M12 19.1v2.4M4.6 4.6l1.7 1.7M17.7 17.7l1.7 1.7M2.5 12h2.4M19.1 12h2.4M4.6 19.4l1.7-1.7M17.7 6.3l1.7-1.7"/></svg>
+        <svg class="icon-moon" viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M20 14.5A8.5 8.5 0 1 1 9.5 4a6.8 6.8 0 0 0 10.5 10.5Z"/></svg>
+      </button>
       <button class="btn-ghost" id="logoutBtn">Lock</button>
     </div>
   </div>
@@ -206,6 +217,7 @@
 
 <div class="toast" id="toast"></div>
 
+<script src="{{ url_for('static', filename='js/theme.js') }}"></script>
 <script src="{{ url_for('static', filename='js/admin.js') }}"></script>
 </body>
 </html>
