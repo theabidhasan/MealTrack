@@ -1,21 +1,42 @@
-/* admin.js — MealTrack security console
+/* app.js — MealTrack front-end
    Zero-trust notes:
-   - Uses the SAME session-validation path as the main app (auth.py),
-     but every admin API call requires the session to carry is_admin=1,
-     checked server-side per request — not cached client-side as a role.
-   - Admin session is granted step-up immediately on admin login, since
-     entering the admin PIN already proves elevated intent.
+   - The session token is held in memory + sessionStorage (tab-scoped),
+     never in a long-lived cookie the app blindly trusts.
+   - Every fetch() sends the token explicitly; the server re-validates
+     it on every single request (see auth.py / app.py).
+   - A visible countdown mirrors the server-side expiry so the user
+     isn't surprised when a stale session is rejected.
+   - Add/edit/delete always go through the step-up PIN modal first.
+
+   Bug fix — this is the actual "Edit/Delete button does nothing" report:
+   app.py sets a strict CSP with `script-src 'self'` and no
+   `unsafe-inline` (see app.py's set_security_headers). Inline
+   `onclick="mealTrack.editMeal(1)"` attributes generated via innerHTML —
+   which is what the old renderMeals()/renderExpenses() did — are
+   governed by script-src, so the browser silently refuses to run them
+   and logs a CSP violation to the console. Nothing in the UI ever
+   surfaced that: the button just looked dead. Add/expense-form buttons
+   worked fine because those use addEventListener() from this external
+   file, which CSP allows. The fix below replaces every inline onclick
+   with event delegation (one click listener per table body, reading a
+   data-id/data-action off the clicked button) so everything runs the
+   same CSP-safe way — no need to loosen the CSP to fix it.
 */
 
 (() => {
   const state = {
-    token: sessionStorage.getItem('mt_admin_token') || null,
-    expiresAt: Number(sessionStorage.getItem('mt_admin_expires_at') || 0),
+    token: sessionStorage.getItem('mt_token') || null,
+    expiresAt: Number(sessionStorage.getItem('mt_expires_at') || 0),
+    pendingAction: null, // function to run after step-up succeeds
+    meals: [],
+    expenses: [],
   };
 
   const $ = (sel) => document.querySelector(sel);
   const $$ = (sel) => Array.from(document.querySelectorAll(sel));
 
+  // Thin wrapper so a missing theme.js (or a browser with no Vibration
+  // API) never breaks a call site — every haptic() call is a safe no-op.
   const haptic = (pattern) => { if (window.mtHaptic) window.mtHaptic(pattern); };
 
   const gate = $('#gate');
@@ -32,6 +53,12 @@
     setTimeout(() => toast.classList.remove('show'), 2600);
   }
 
+  function fmtDate(d) {
+    return d; // already YYYY-MM-DD from server
+  }
+
+  // ---------------- PIN gate ----------------
+
   function renderPinDots(buffer, dotsEl, errorState = false) {
     const dots = dotsEl.querySelectorAll('.pin-dot');
     dots.forEach((dot, i) => {
@@ -46,9 +73,9 @@
     setTimeout(() => renderPinDots('', dotsEl, false), 500);
   }
 
-  async function submitAdminPin(pin) {
+  async function submitPin(pin) {
     try {
-      const res = await fetch('/api/auth/admin-login', {
+      const res = await fetch('/api/auth/login', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ pin }),
@@ -57,26 +84,47 @@
       if (data.ok) {
         state.token = data.token;
         state.expiresAt = Date.now() + data.expires_in_min * 60 * 1000;
-        sessionStorage.setItem('mt_admin_token', state.token);
-        sessionStorage.setItem('mt_admin_expires_at', String(state.expiresAt));
+        sessionStorage.setItem('mt_token', state.token);
+        sessionStorage.setItem('mt_expires_at', String(state.expiresAt));
         enterApp();
+      } else if (res.status === 429) {
+        // Rate-limited — not a wrong PIN, don't tell the user it is.
+        shakeError(pinDots, gateError, data.message || 'Too many attempts. Try again shortly.');
+        state.pinBuffer = '';
+      } else if (data.error === 'invalid_pin') {
+        shakeError(pinDots, gateError, 'Incorrect PIN. Try again.');
+        state.pinBuffer = '';
       } else {
-        shakeError(pinDots, gateError, 'Incorrect admin PIN.');
+        // Anything else (500 internal_error from a DB/connection problem,
+        // a malformed response, etc.) is NOT the same as a wrong PIN — a
+        // correct PIN hitting a backend error used to show "Incorrect
+        // PIN. Try again." here, which is actively misleading: the user
+        // re-types the SAME correct PIN believing they mistyped it, when
+        // the real problem is the server/database and retyping won't fix
+        // it. Surface the real message so that's obvious.
+        shakeError(pinDots, gateError, data.message || 'Server error — check your connection and try again.');
+        state.pinBuffer = '';
       }
     } catch (e) {
       shakeError(pinDots, gateError, 'Connection error. Try again.');
+      state.pinBuffer = '';
     }
   }
 
   /*
-   * Bug fix: previously this had a separate keydown listener that filtered
-   * for digit/Backspace keys and then did nothing with them — physical
-   * keyboard PIN entry silently didn't work on the admin console at all
-   * (only mouse clicks on the on-screen keypad did anything). wireKeypad
-   * now owns a single buffer for both input methods, gated by isActive()
-   * so it only responds while the gate is actually showing. See app.js's
-   * wireKeypad for the fuller version of this fix (it also unifies the
-   * step-up modal's keypad, which this file doesn't have).
+   * Bug fix: the PIN gate used to track TWO separate buffers for the same
+   * six dots — a local `buffer` closed over by the click handler, and
+   * `state.pinBuffer` read only by a second, independent keydown handler.
+   * Clicking some digits then typing others (or vice versa) left the two
+   * out of sync, so the dots could show one buffer while a completed PIN
+   * came from the other. wireKeypad now owns a single buffer that both
+   * mouse clicks and physical-keyboard digits feed into, and it takes an
+   * `isActive()` check so each keypad (gate vs. step-up modal) only
+   * responds to keyboard input while it's actually the one showing —
+   * previously the step-up modal had NO keyboard support at all (only
+   * the main gate's keydown listener existed), so confirming an
+   * edit/delete required reaching for the mouse even for someone who'd
+   * typed the PIN with a keyboard moments earlier.
    */
   function wireKeypad(keypadEl, dotsEl, maxLen, onComplete, isActive) {
     let buffer = '';
@@ -109,12 +157,70 @@
       else if (e.key === 'Backspace') backspace();
       else if (e.key === 'Escape') clear();
     });
+
+    return { reset: clear };
   }
 
   wireKeypad($('#keypad'), pinDots, 6, (pin) => {
     gateError.textContent = '';
-    submitAdminPin(pin);
+    submitPin(pin);
   }, () => gate.style.display !== 'none');
+
+  // ---------------- Step-up modal ----------------
+
+  const stepUpModal = $('#stepUpModal');
+  const stepUpDots = $('#stepUpDots');
+  const stepUpError = $('#stepUpError');
+  const stepUpKeypadCtl = wireKeypad($('#stepUpKeypad'), stepUpDots, 6, async (pin) => {
+    stepUpError.textContent = '';
+    try {
+      const res = await fetch('/api/auth/step-up', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', 'X-Session-Token': state.token },
+        body: JSON.stringify({ pin }),
+      });
+      if (res.status === 401) {
+        // Session itself was rejected (expired / device mismatch) — this is
+        // NOT a wrong-PIN case, so don't blame the PIN. Bounce to the gate.
+        closeStepUp();
+        returnToGate('Your session is no longer valid. Please enter the PIN again.');
+        return;
+      }
+      const data = await res.json();
+      if (data.ok) {
+        const action = state.pendingAction;
+        state.pendingCancel = null;
+        closeStepUp();
+        if (action) action();
+      } else if (res.status === 429) {
+        shakeError(stepUpDots, stepUpError, data.message || 'Too many attempts. Try again shortly.');
+      } else {
+        shakeError(stepUpDots, stepUpError, 'Incorrect PIN.');
+      }
+    } catch (e) {
+      shakeError(stepUpDots, stepUpError, 'Connection error.');
+    }
+  }, () => stepUpModal.classList.contains('active'));
+
+  function requireStepUp(action, onCancel) {
+    state.pendingAction = action;
+    state.pendingCancel = onCancel || null;
+    stepUpModal.classList.add('active');
+    stepUpKeypadCtl.reset();
+    stepUpError.textContent = '';
+  }
+
+  function closeStepUp() {
+    stepUpModal.classList.remove('active');
+    state.pendingAction = null;
+  }
+
+  $('#stepUpCancel').addEventListener('click', () => {
+    const onCancel = state.pendingCancel;
+    state.pendingCancel = null;
+    closeStepUp();
+    if (onCancel) onCancel();
+  });
 
   // ---------------- Session lifecycle ----------------
 
@@ -122,15 +228,16 @@
     gate.style.display = 'none';
     app.classList.add('active');
     startSessionTimer();
-    loadAll();
+    loadMeals();
+    loadExpenses();
   }
 
   function returnToGate(message) {
     app.classList.remove('active');
     gate.style.display = 'flex';
     state.token = null;
-    sessionStorage.removeItem('mt_admin_token');
-    sessionStorage.removeItem('mt_admin_expires_at');
+    sessionStorage.removeItem('mt_token');
+    sessionStorage.removeItem('mt_expires_at');
     if (message) gateError.textContent = message;
   }
 
@@ -142,7 +249,7 @@
       const remainingMs = state.expiresAt - Date.now();
       if (remainingMs <= 0) {
         clearInterval(timerInterval);
-        returnToGate('Session expired. Enter admin PIN again.');
+        returnToGate('Session expired. Enter PIN again.');
         return;
       }
       const mins = Math.floor(remainingMs / 60000);
@@ -154,71 +261,83 @@
 
   $('#logoutBtn').addEventListener('click', async () => {
     try {
-      await fetch('/api/auth/logout', { method: 'POST', headers: { 'X-Session-Token': state.token } });
-    } catch (e) {}
+      await fetch('/api/auth/logout', {
+        method: 'POST',
+        headers: { 'X-Session-Token': state.token },
+      });
+    } catch (e) { /* best effort */ }
     returnToGate();
   });
 
-  async function rawFetch(url, options = {}) {
+  async function rawFetch(url, options) {
     const headers = Object.assign({ 'X-Session-Token': state.token }, options.headers || {});
-    const res = await fetch(url, Object.assign({}, options, { headers }));
+    let res;
+    try {
+      res = await fetch(url, Object.assign({}, options, { headers }));
+    } catch (networkErr) {
+      showToast('Network error — could not reach the server.', true);
+      throw networkErr;
+    }
     if (res.status === 401) {
-      returnToGate('Session expired or not authorized.');
+      returnToGate('Session expired. Enter PIN again.');
       throw new Error('unauthorized');
     }
     let data;
     try {
       data = await res.json();
-    } catch (e) {
+    } catch (parseErr) {
+      // The server now always returns JSON, even for 404/413/500 (see
+      // app.py's global error handlers) — but keep this fallback in case
+      // a proxy or the browser itself injects a non-JSON error page.
       showToast(`Server returned an unexpected response (HTTP ${res.status}).`, true);
-      throw e;
+      throw parseErr;
     }
     return { res, data };
   }
 
   /*
-   * Admin write routes (currently just Settings) require the same
-   * step-up re-check as the main ledger's add/edit/delete. admin.html
-   * has no step-up modal of its own — admin-login already grants an
-   * initial step-up (see app.py's admin_login), but it still expires
-   * after auth.STEP_UP_MINUTES. Rather than duplicate the full PIN-pad
-   * modal here, apiFetch prompts with a plain browser prompt() for the
-   * PIN and retries once. This keeps parity with the main app's
-   * "re-verify before sensitive writes" rule without a second modal
-   * implementation to maintain.
+   * Bug fix — this is what "Edit/Delete not working" actually was:
+   * every write route requires a step-up PIN check that's only valid
+   * for 5 minutes (auth.STEP_UP_MINUTES). If a person loaded the page,
+   * looked around, then clicked Edit or Delete more than 5 minutes
+   * later, the server correctly rejected the request with
+   * {code: "step_up_required"} — but nothing here ever looked at that
+   * response to re-open the step-up modal. The click just produced a
+   * toast reading "step_up_required" and stopped. From the user's side
+   * that looks exactly like a dead button.
+   *
+   * apiFetch now recognizes that specific response and transparently:
+   *   1. opens the step-up modal,
+   *   2. waits for a correct PIN,
+   *   3. re-sends the ORIGINAL request,
+   *   4. resolves with the result of the retry.
+   * The caller (deleteMeal, editMeal, the add-entry forms, etc.) never
+   * needs to know a re-prompt happened — it just gets a normal
+   * {ok:true,...} response once the person re-enters their PIN.
    */
-  async function stepUpAndRetry(url, options) {
-    const pin = window.prompt('Re-enter your admin PIN to confirm this change:');
-    if (!pin) return { ok: false, error: 'step_up_cancelled' };
-    try {
-      const stepRes = await fetch('/api/auth/step-up', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json', 'X-Session-Token': state.token },
-        body: JSON.stringify({ pin }),
-      });
-      const stepData = await stepRes.json();
-      if (!stepData.ok) {
-        showToast(stepData.message || 'Incorrect PIN.', true);
-        return { ok: false, error: 'invalid_pin' };
-      }
-    } catch (e) {
-      showToast('Connection error during PIN check.', true);
-      return { ok: false, error: 'request_failed' };
-    }
-    try {
-      const { data } = await rawFetch(url, options);
-      return data;
-    } catch (e) {
-      return { ok: false, error: 'request_failed' };
-    }
-  }
-
   async function apiFetch(url, options = {}) {
     const { res, data } = await rawFetch(url, options);
+
     if (res.status === 403 && data && data.code === 'step_up_required') {
-      return stepUpAndRetry(url, options);
+      const retried = await new Promise((resolve) => {
+        requireStepUp(async () => {
+          try {
+            const { data: retryData } = await rawFetch(url, options);
+            resolve(retryData);
+          } catch (e) {
+            resolve({ ok: false, error: 'request_failed' });
+          }
+        }, /* onCancel */ () => resolve({ ok: false, error: 'step_up_cancelled' }));
+      });
+      return retried;
     }
+
     if (!res.ok && data && data.ok === undefined) {
+      // Defensive: some error paths may not have the {ok:false, error:...}
+      // shape (shouldn't happen now that app.py has global JSON error
+      // handlers, but kept as a safety net). Every normal {ok:false,...}
+      // failure is left for the calling code to show — it already does,
+      // at every call site — so this doesn't double-toast.
       showToast(data.error || `Request failed (HTTP ${res.status}).`, true);
     }
     return data;
@@ -238,13 +357,340 @@
     });
   });
 
-  // ---------------- Data loading ----------------
+  // ---------------- Meals ----------------
 
-  // Upgraded for consistency/defense-in-depth with app.js's fix — this
-  // file doesn't currently build any attribute values from user text, so
-  // it wasn't exploitable here, but this keeps all three front-end files
-  // sharing one safe implementation instead of the div/innerHTML trick
-  // (which only escapes &, <, > — not quotes).
+  let selectedPoints = null;
+  $$('.point-btn').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      haptic(10);
+      $$('.point-btn').forEach((b) => b.classList.remove('selected'));
+      btn.classList.add('selected');
+      selectedPoints = Number(btn.dataset.points);
+    });
+  });
+
+  async function loadMeals() {
+    try {
+      const data = await apiFetch('/api/meals');
+      if (!data.ok) return;
+      state.meals = data.meals;
+      renderMeals();
+    } catch (e) { /* handled by apiFetch */ }
+  }
+
+  const ICON_EDIT = '<svg viewBox="0 0 20 20" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.6"><path d="M13.7 3.3a1.6 1.6 0 0 1 2.3 2.3L6.8 14.8l-3 .7.7-3 9.2-9.2Z" stroke-linecap="round" stroke-linejoin="round"/></svg>';
+  const ICON_DELETE = '<svg viewBox="0 0 20 20" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.6"><path d="M4.5 5.5h11M8 5.5V4a1 1 0 0 1 1-1h2a1 1 0 0 1 1 1v1.5M6 5.5l.6 9.4a1 1 0 0 0 1 .9h4.8a1 1 0 0 0 1-.9l.6-9.4" stroke-linecap="round" stroke-linejoin="round"/></svg>';
+
+  function renderMeals() {
+    const tbody = $('#mealRows');
+    if (state.meals.length === 0) {
+      tbody.innerHTML = '<tr><td colspan="4" class="empty-state">No meals logged yet — add the first entry above.</td></tr>';
+    } else {
+      tbody.innerHTML = state.meals.map((m) => `
+        <tr>
+          <td class="date-cell" data-label="Date">${fmtDate(m.entry_date)}</td>
+          <td data-label="Person">${escapeHtml(m.person_name)}</td>
+          <td data-label="Points"><span class="points-badge">${m.points}</span></td>
+          <td data-label="">
+            <div class="row-actions">
+              <button type="button" class="icon-btn" title="Edit" data-action="edit-meal" data-id="${m.id}">${ICON_EDIT}</button>
+              <button type="button" class="icon-btn danger" title="Delete" data-action="delete-meal" data-id="${m.id}">${ICON_DELETE}</button>
+            </div>
+          </td>
+        </tr>
+      `).join('');
+    }
+
+    const totalsByPerson = {};
+    let grandTotal = 0;
+    state.meals.forEach((m) => {
+      totalsByPerson[m.person_name] = (totalsByPerson[m.person_name] || 0) + m.points;
+      grandTotal += m.points;
+    });
+    const totalsEl = $('#mealTotals');
+    const cells = Object.entries(totalsByPerson)
+      .sort((a, b) => b[1] - a[1])
+      .map(([name, pts]) => `<div class="total-cell"><div class="label">${escapeHtml(name)}</div><div class="value">${pts} pts</div></div>`)
+      .join('');
+    totalsEl.innerHTML = cells + `<div class="total-cell"><div class="label">Total</div><div class="value">${grandTotal} pts</div></div>`;
+  }
+
+  $('#mealForm').addEventListener('submit', (e) => {
+    e.preventDefault();
+    const name = $('#mealName').value.trim();
+    const msgEl = $('#mealMsg');
+    msgEl.classList.remove('success');
+
+    if (!name) { msgEl.textContent = 'Enter a person name.'; return; }
+    if (!selectedPoints) { msgEl.textContent = 'Select points (1–4).'; return; }
+
+    msgEl.textContent = '';
+    requireStepUp(async () => {
+      try {
+        const data = await apiFetch('/api/meals', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ person_name: name, points: selectedPoints, actor_name: name }),
+        });
+        if (data.ok) {
+          $('#mealForm').reset();
+          $$('.point-btn').forEach((b) => b.classList.remove('selected'));
+          selectedPoints = null;
+          msgEl.textContent = 'Entry added.';
+          msgEl.classList.add('success');
+          showToast('Meal entry added');
+          loadMeals();
+        } else {
+          msgEl.textContent = data.error || 'Failed to add entry.';
+        }
+      } catch (e) { /* handled */ }
+    });
+  });
+
+  // Event delegation for meal row actions — CSP-safe (see file header).
+  // One listener on the table body handles both Edit and Delete for every
+  // row, current or future, instead of per-row inline attributes.
+  $('#mealRows').addEventListener('click', (e) => {
+    const btn = e.target.closest('button[data-action]');
+    if (!btn) return;
+    const id = Number(btn.dataset.id);
+    if (btn.dataset.action === 'edit-meal') editMeal(id);
+    else if (btn.dataset.action === 'delete-meal') deleteMeal(id);
+  });
+
+  function deleteMeal(id) {
+    requireStepUp(async () => {
+      const data = await apiFetch(`/api/meals/${id}`, { method: 'DELETE' });
+      if (data.ok) { showToast('Entry deleted'); loadMeals(); }
+      else showToast(data.error || 'Delete failed', true);
+    });
+  }
+
+  function editMeal(id) {
+    const meal = state.meals.find((m) => m.id === id);
+    if (!meal) return;
+    openEditModal({
+      title: 'Edit meal entry',
+      fields: [
+        { key: 'person_name', label: 'Person', value: meal.person_name, type: 'text' },
+        { key: 'points', label: 'Points', value: meal.points, type: 'points' },
+        { key: 'entry_date', label: 'Date', value: meal.entry_date, type: 'date' },
+      ],
+      onSave: (values) => requireStepUp(async () => {
+        const data = await apiFetch(`/api/meals/${id}`, {
+          method: 'PUT',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify(Object.assign({ actor_name: values.person_name }, values)),
+        });
+        if (data.ok) { showToast('Entry updated'); loadMeals(); closeEditModal(); }
+        else showToast(data.error || 'Update failed', true);
+      }),
+    });
+  }
+
+  // ---------------- Expenses ----------------
+
+  async function loadExpenses() {
+    try {
+      const data = await apiFetch('/api/expenses');
+      if (!data.ok) return;
+      state.expenses = data.expenses;
+      renderExpenses();
+    } catch (e) { /* handled */ }
+  }
+
+  function renderExpenses() {
+    const tbody = $('#expenseRows');
+    if (state.expenses.length === 0) {
+      tbody.innerHTML = '<tr><td colspan="5" class="empty-state">No expenses logged yet — add the first entry above.</td></tr>';
+    } else {
+      tbody.innerHTML = state.expenses.map((x) => `
+        <tr>
+          <td class="date-cell" data-label="Date">${fmtDate(x.entry_date)}</td>
+          <td data-label="Item">${escapeHtml(x.item_name)}</td>
+          <td class="num" data-label="Amount">${x.amount.toFixed(2)}</td>
+          <td data-label="Buyer">${escapeHtml(x.buyer_name)}</td>
+          <td data-label="">
+            <div class="row-actions">
+              <button type="button" class="icon-btn" title="Edit" data-action="edit-expense" data-id="${x.id}">${ICON_EDIT}</button>
+              <button type="button" class="icon-btn danger" title="Delete" data-action="delete-expense" data-id="${x.id}">${ICON_DELETE}</button>
+            </div>
+          </td>
+        </tr>
+      `).join('');
+    }
+
+    const totalsByBuyer = {};
+    let grandTotal = 0;
+    state.expenses.forEach((x) => {
+      totalsByBuyer[x.buyer_name] = (totalsByBuyer[x.buyer_name] || 0) + x.amount;
+      grandTotal += x.amount;
+    });
+    const totalsEl = $('#expenseTotals');
+    const cells = Object.entries(totalsByBuyer)
+      .sort((a, b) => b[1] - a[1])
+      .map(([name, amt]) => `<div class="total-cell"><div class="label">${escapeHtml(name)}</div><div class="value">${amt.toFixed(2)}</div></div>`)
+      .join('');
+    totalsEl.innerHTML = cells + `<div class="total-cell"><div class="label">Total</div><div class="value">${grandTotal.toFixed(2)}</div></div>`;
+  }
+
+  $('#expenseForm').addEventListener('submit', (e) => {
+    e.preventDefault();
+    const item = $('#expItem').value.trim();
+    const amount = $('#expAmount').value;
+    const buyer = $('#expBuyer').value.trim();
+    const msgEl = $('#expenseMsg');
+    msgEl.classList.remove('success');
+
+    if (!item || !buyer) { msgEl.textContent = 'Fill in item and buyer.'; return; }
+    if (amount === '' || Number(amount) < 0) { msgEl.textContent = 'Enter a valid amount.'; return; }
+
+    msgEl.textContent = '';
+    requireStepUp(async () => {
+      try {
+        const data = await apiFetch('/api/expenses', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ item_name: item, amount: Number(amount), buyer_name: buyer, actor_name: buyer }),
+        });
+        if (data.ok) {
+          $('#expenseForm').reset();
+          msgEl.textContent = 'Entry added.';
+          msgEl.classList.add('success');
+          showToast('Expense entry added');
+          loadExpenses();
+        } else {
+          msgEl.textContent = data.error || 'Failed to add entry.';
+        }
+      } catch (e) { /* handled */ }
+    });
+  });
+
+  // Event delegation for expense row actions — same CSP-safe pattern as
+  // the meal table above.
+  $('#expenseRows').addEventListener('click', (e) => {
+    const btn = e.target.closest('button[data-action]');
+    if (!btn) return;
+    const id = Number(btn.dataset.id);
+    if (btn.dataset.action === 'edit-expense') editExpense(id);
+    else if (btn.dataset.action === 'delete-expense') deleteExpense(id);
+  });
+
+  function deleteExpense(id) {
+    requireStepUp(async () => {
+      const data = await apiFetch(`/api/expenses/${id}`, { method: 'DELETE' });
+      if (data.ok) { showToast('Entry deleted'); loadExpenses(); }
+      else showToast(data.error || 'Delete failed', true);
+    });
+  }
+
+  function editExpense(id) {
+    const exp = state.expenses.find((x) => x.id === id);
+    if (!exp) return;
+    openEditModal({
+      title: 'Edit expense entry',
+      fields: [
+        { key: 'item_name', label: 'Item', value: exp.item_name, type: 'text' },
+        { key: 'amount', label: 'Amount', value: exp.amount, type: 'number' },
+        { key: 'buyer_name', label: 'Buyer', value: exp.buyer_name, type: 'text' },
+        { key: 'entry_date', label: 'Date', value: exp.entry_date, type: 'date' },
+      ],
+      onSave: (values) => requireStepUp(async () => {
+        const data = await apiFetch(`/api/expenses/${id}`, {
+          method: 'PUT',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify(Object.assign({ actor_name: values.buyer_name }, values)),
+        });
+        if (data.ok) { showToast('Entry updated'); loadExpenses(); closeEditModal(); }
+        else showToast(data.error || 'Update failed', true);
+      }),
+    });
+  }
+
+  // ---------------- Edit modal (generic) ----------------
+
+  const editModal = $('#editModal');
+  let currentEditConfig = null;
+
+  function openEditModal(config) {
+    currentEditConfig = config;
+    $('#editModalTitle').textContent = config.title;
+    const body = $('#editModalBody');
+    body.innerHTML = config.fields.map((f) => {
+      if (f.type === 'points') {
+        return `
+          <div class="field" style="margin-bottom:14px;">
+            <label>${f.label}</label>
+            <div class="point-select" data-field="${f.key}">
+              ${[1, 2, 3, 4].map((p) => `<button type="button" class="point-btn ${p === f.value ? 'selected' : ''}" data-points="${p}">${p}</button>`).join('')}
+            </div>
+          </div>`;
+      }
+      return `
+        <div class="field" style="margin-bottom:14px;">
+          <label>${f.label}</label>
+          <input type="${f.type === 'date' ? 'date' : f.type === 'number' ? 'number' : 'text'}"
+                 ${f.type === 'number' ? 'step="0.01" min="0"' : ''}
+                 data-field="${f.key}" value="${escapeHtml(String(f.value))}">
+        </div>`;
+    }).join('');
+
+    body.querySelectorAll('.point-select').forEach((sel) => {
+      sel.addEventListener('click', (e) => {
+        const btn = e.target.closest('button');
+        if (!btn) return;
+        sel.querySelectorAll('.point-btn').forEach((b) => b.classList.remove('selected'));
+        btn.classList.add('selected');
+      });
+    });
+
+    editModal.classList.add('active');
+  }
+
+  function closeEditModal() {
+    editModal.classList.remove('active');
+    currentEditConfig = null;
+  }
+
+  $('#editCancel').addEventListener('click', closeEditModal);
+
+  $('#editSave').addEventListener('click', () => {
+    if (!currentEditConfig) return;
+    const body = $('#editModalBody');
+    const values = {};
+    currentEditConfig.fields.forEach((f) => {
+      if (f.type === 'points') {
+        const sel = body.querySelector(`.point-select[data-field="${f.key}"] .point-btn.selected`);
+        values[f.key] = sel ? Number(sel.dataset.points) : f.value;
+      } else {
+        const input = body.querySelector(`[data-field="${f.key}"]`);
+        values[f.key] = f.type === 'number' ? Number(input.value) : input.value;
+      }
+    });
+    const onSave = currentEditConfig.onSave;
+    // Hide the edit modal BEFORE the step-up modal opens — two full-screen
+    // overlays stacked on top of each other otherwise block clicks on the
+    // step-up keypad underneath (it's rendered first in the DOM, so it
+    // sits below the edit modal in stacking order).
+    editModal.classList.remove('active');
+    currentEditConfig = null;
+    onSave(values);
+  });
+
+  /*
+   * Bug fix (security): the old implementation set a <div>'s textContent
+   * and read back innerHTML. That escapes &, <, and > — enough for safe
+   * TEXT-node output — but the DOM's HTML serializer does NOT escape
+   * double quotes in text content, only inside attribute values. This
+   * function's result was also used to build the edit modal's
+   * value="${escapeHtml(...)}" attributes (see openEditModal below). A
+   * person name containing a literal `"` (e.g. entered as
+   * `" onmouseover="alert(1)`) would close the attribute early and let
+   * the rest of the string land as raw HTML/attributes on the input tag
+   * — a real stored-XSS path into the edit modal. Escaping quotes
+   * explicitly makes the same function safe in both text and attribute
+   * contexts.
+   */
   function escapeHtml(str) {
     return String(str == null ? '' : str)
       .replace(/&/g, '&amp;')
@@ -253,237 +699,6 @@
       .replace(/"/g, '&quot;')
       .replace(/'/g, '&#39;');
   }
-
-  async function loadAll() {
-    await Promise.all([loadSummary(), loadAccessLogs(), loadAuditLogs(), loadSessions()]);
-  }
-
-  async function loadSummary() {
-    try {
-      const data = await apiFetch('/api/admin/summary');
-      if (!data.ok) return;
-      renderStats(data);
-      renderMealChart(data.meal_totals);
-      renderExpenseChart(data.expense_totals);
-      renderTrendChart(data.meals_by_date, data.expenses_by_date);
-      renderExpenseDayChart(data.expenses_by_date_and_buyer);
-      renderBalances(data.balances);
-    } catch (e) {}
-  }
-
-  function renderStats(data) {
-    const grid = $('#statGrid');
-    grid.innerHTML = `
-      <div class="stat-card">
-        <div class="stat-label">Total Meal Points</div>
-        <div class="stat-value">${data.total_points}</div>
-        <div class="stat-sub">across ${data.meal_totals.length} people</div>
-      </div>
-      <div class="stat-card">
-        <div class="stat-label">Total Expenses</div>
-        <div class="stat-value">${data.total_amount.toFixed(2)}</div>
-        <div class="stat-sub">across ${data.expense_totals.length} buyers</div>
-      </div>
-      <div class="stat-card">
-        <div class="stat-label">Cost per Point</div>
-        <div class="stat-value">${data.rate_per_point.toFixed(2)}</div>
-        <div class="stat-sub">total spend ÷ total points</div>
-      </div>
-    `;
-  }
-
-  function renderMealChart(totals, targetSel = '#mealChart') {
-    const el = $(targetSel);
-    if (!totals.length) { el.innerHTML = '<p class="empty-state">No meal data yet.</p>'; return; }
-    const max = Math.max(...totals.map((t) => t.total_points));
-    el.innerHTML = totals.map((t) => `
-      <div class="bar-row">
-        <div class="bar-name">${escapeHtml(t.person_name)}</div>
-        <div class="bar-track"><div class="bar-fill" style="width:${(t.total_points / max) * 100}%"></div></div>
-        <div class="bar-value">${t.total_points} pts</div>
-      </div>
-    `).join('');
-  }
-
-  function renderExpenseChart(totals, targetSel = '#expenseChart') {
-    const el = $(targetSel);
-    if (!totals.length) { el.innerHTML = '<p class="empty-state">No expense data yet.</p>'; return; }
-    const max = Math.max(...totals.map((t) => t.total_spent));
-    el.innerHTML = totals.map((t) => `
-      <div class="bar-row">
-        <div class="bar-name">${escapeHtml(t.buyer_name)}</div>
-        <div class="bar-track"><div class="bar-fill" style="width:${(t.total_spent / max) * 100}%"></div></div>
-        <div class="bar-value">${t.total_spent.toFixed(2)}</div>
-      </div>
-    `).join('');
-  }
-
-  // ---------------- Trend chart (inline SVG, no external chart library) ----------------
-
-  function renderTrendChart(mealsByDate, expensesByDate) {
-    const el = $('#trendChart');
-    const dateSet = new Set([...mealsByDate.map(d => d.entry_date), ...expensesByDate.map(d => d.entry_date)]);
-    const dates = Array.from(dateSet).sort();
-    if (dates.length < 2) {
-      el.innerHTML = '<p class="empty-state">Need at least two days of data to chart a trend.</p>';
-      return;
-    }
-    const mealMap = Object.fromEntries(mealsByDate.map(d => [d.entry_date, d.points]));
-    const expMap = Object.fromEntries(expensesByDate.map(d => [d.entry_date, d.amount]));
-    const mealSeries = dates.map(d => mealMap[d] || 0);
-    const expSeries = dates.map(d => expMap[d] || 0);
-
-    const W = 640, H = 200, padL = 34, padR = 12, padT = 14, padB = 24;
-    const plotW = W - padL - padR, plotH = H - padT - padB;
-    const maxMeal = Math.max(...mealSeries, 1);
-    const maxExp = Math.max(...expSeries, 1);
-
-    const x = (i) => padL + (dates.length === 1 ? 0 : (i / (dates.length - 1)) * plotW);
-    const yFor = (max) => (v) => padT + plotH - (v / max) * plotH;
-
-    const buildPath = (series, max) => {
-      const yf = yFor(max);
-      return series.map((v, i) => `${i === 0 ? 'M' : 'L'} ${x(i).toFixed(1)} ${yf(v).toFixed(1)}`).join(' ');
-    };
-    const buildArea = (series, max) => {
-      const yf = yFor(max);
-      const top = series.map((v, i) => `${i === 0 ? 'M' : 'L'} ${x(i).toFixed(1)} ${yf(v).toFixed(1)}`).join(' ');
-      return `${top} L ${x(series.length - 1).toFixed(1)} ${(padT + plotH).toFixed(1)} L ${x(0).toFixed(1)} ${(padT + plotH).toFixed(1)} Z`;
-    };
-
-    const gridLines = [0, 0.5, 1].map(f => {
-      const y = padT + plotH * f;
-      return `<line class="grid-line" x1="${padL}" y1="${y}" x2="${W - padR}" y2="${y}" />`;
-    }).join('');
-
-    const mealDots = mealSeries.map((v, i) => `<circle class="trend-dot meals" stroke="var(--ember)" cx="${x(i).toFixed(1)}" cy="${yFor(maxMeal)(v).toFixed(1)}" r="3"><title>${escapeHtml(dates[i])}: ${v} pts</title></circle>`).join('');
-    const expDots = expSeries.map((v, i) => `<circle class="trend-dot expenses" stroke="var(--rust-bright)" cx="${x(i).toFixed(1)}" cy="${yFor(maxExp)(v).toFixed(1)}" r="3"><title>${escapeHtml(dates[i])}: ${v.toFixed(2)}</title></circle>`).join('');
-
-    const firstLabel = dates[0];
-    const lastLabel = dates[dates.length - 1];
-
-    el.innerHTML = `
-      <svg class="trend-svg" viewBox="0 0 ${W} ${H}" preserveAspectRatio="none">
-        ${gridLines}
-        <path class="trend-area meals" d="${buildArea(mealSeries, maxMeal)}" fill="var(--ember)" />
-        <path class="trend-area expenses" d="${buildArea(expSeries, maxExp)}" fill="var(--rust-bright)" />
-        <path class="trend-line meals" d="${buildPath(mealSeries, maxMeal)}" />
-        <path class="trend-line expenses" d="${buildPath(expSeries, maxExp)}" />
-        ${mealDots}
-        ${expDots}
-        <text x="${padL}" y="${H - 4}" font-size="10" fill="var(--ink-500)" font-family="var(--font-mono)">${escapeHtml(firstLabel)}</text>
-        <text x="${W - padR}" y="${H - 4}" font-size="10" fill="var(--ink-500)" font-family="var(--font-mono)" text-anchor="end">${escapeHtml(lastLabel)}</text>
-      </svg>
-      <div class="trend-legend">
-        <span><i class="swatch meals"></i> Meal points / day</span>
-        <span><i class="swatch expenses"></i> Expenses / day</span>
-      </div>
-    `;
-  }
-
-  // ---------------- Expenses by day, by buyer (stacked bar, inline SVG) ----------------
-
-  const CHART_PALETTE = ['#d9a552', '#a4432c', '#4c7a4f', '#7a9ec2', '#b06fae', '#c2895a', '#6f9e8c', '#c25a6f'];
-
-  function renderExpenseDayChart(rows) {
-    const el = $('#expenseDayChart');
-    if (!rows || !rows.length) {
-      el.innerHTML = '<p class="empty-state">No expense data yet.</p>';
-      return;
-    }
-
-    // Pivot the flat (date, buyer, amount) rows into { date -> { buyer -> amount } }
-    // and collect the sorted list of dates + the sorted list of distinct buyers.
-    const dates = [];
-    const buyerSet = new Set();
-    const byDate = {};
-    rows.forEach((r) => {
-      buyerSet.add(r.buyer_name);
-      if (!byDate[r.entry_date]) { byDate[r.entry_date] = {}; dates.push(r.entry_date); }
-      byDate[r.entry_date][r.buyer_name] = r.amount;
-    });
-    dates.sort();
-    const buyers = Array.from(buyerSet).sort();
-    const buyerColor = Object.fromEntries(buyers.map((b, i) => [b, CHART_PALETTE[i % CHART_PALETTE.length]]));
-
-    const dayTotals = dates.map((d) => buyers.reduce((sum, b) => sum + (byDate[d][b] || 0), 0));
-    const maxTotal = Math.max(...dayTotals, 1);
-
-    const W = 680;
-    const barW = Math.max(18, Math.min(48, Math.floor((W - 60) / dates.length) - 8));
-    const gap = 10;
-    const chartW = Math.max(W, dates.length * (barW + gap) + 60);
-    const H = 260, padT = 16, padB = 34, padL = 46;
-    const plotH = H - padT - padB;
-
-    const gridLines = [0, 0.25, 0.5, 0.75, 1].map((f) => {
-      const y = padT + plotH * (1 - f);
-      const label = (maxTotal * f).toFixed(0);
-      return `<line class="grid-line" x1="${padL}" y1="${y}" x2="${chartW - 10}" y2="${y}" />
-              <text class="amount-axis-label" x="${padL - 6}" y="${y + 3}" text-anchor="end">${label}</text>`;
-    }).join('');
-
-    const bars = dates.map((d, i) => {
-      const x = padL + 14 + i * (barW + gap);
-      let yCursor = padT + plotH;
-      const segments = buyers.map((b) => {
-        const amt = byDate[d][b] || 0;
-        if (amt <= 0) return '';
-        const segH = (amt / maxTotal) * plotH;
-        yCursor -= segH;
-        return `<rect x="${x}" y="${yCursor.toFixed(1)}" width="${barW}" height="${segH.toFixed(1)}" fill="${buyerColor[b]}" rx="2">
-                  <title>${escapeHtml(d)} — ${escapeHtml(b)}: ${amt.toFixed(2)}</title>
-                </rect>`;
-      }).join('');
-      const dayTotal = dayTotals[i];
-      const labelY = padT + plotH + 16;
-      // Rotate date labels when there are many days, to avoid overlap.
-      const shortLabel = d.slice(5); // MM-DD
-      return `${segments}
-              <text class="day-axis-label" x="${x + barW / 2}" y="${labelY}" text-anchor="middle">${escapeHtml(shortLabel)}</text>
-              <text class="day-axis-label" x="${x + barW / 2}" y="${(padT + plotH - (dayTotal / maxTotal) * plotH - 6).toFixed(1)}" text-anchor="middle" fill="var(--ink-700)">${dayTotal.toFixed(0)}</text>`;
-    }).join('');
-
-    const legend = buyers.map((b) => `<span><i class="swatch" style="background:${buyerColor[b]}"></i>${escapeHtml(b)}</span>`).join('');
-
-    el.innerHTML = `
-      <div style="overflow-x:auto;">
-        <svg class="expense-day-svg" viewBox="0 0 ${chartW} ${H}" style="min-width:${chartW}px;">
-          ${gridLines}
-          ${bars}
-        </svg>
-      </div>
-      <div class="expense-day-legend">${legend}</div>
-    `;
-  }
-
-  function renderBalances(balances, targetSel = '#balanceRows') {
-    const tbody = $(targetSel);
-    if (!balances.length) {
-      tbody.innerHTML = '<tr><td colspan="5" class="empty-state">No data yet.</td></tr>';
-      return;
-    }
-    tbody.innerHTML = balances.map((b) => {
-      const pillClass = b.net > 0.001 ? 'pos' : b.net < -0.001 ? 'neg' : 'zero';
-      const sign = b.net > 0 ? '+' : '';
-      return `
-        <tr>
-          <td data-label="Person">${escapeHtml(b.name)}</td>
-          <td class="num" data-label="Points">${b.points}</td>
-          <td class="num" data-label="Spent">${b.spent.toFixed(2)}</td>
-          <td class="num" data-label="Owed">${b.owed_for_meals.toFixed(2)}</td>
-          <td data-label="Net"><span class="balance-pill ${pillClass}">${sign}${b.net.toFixed(2)}</span></td>
-        </tr>
-      `;
-    }).join('');
-  }
-
-  const eventStyle = (event) => {
-    if (event.includes('fail') || event === 'session_reject') return 'fail';
-    if (event.includes('success')) return 'ok';
-    if (event === 'session_expired') return 'warn';
-    return 'neutral';
-  };
 
   // ---------------- Reports (daily / weekly / monthly) ----------------
 
@@ -496,6 +711,10 @@
     return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}`;
   }
 
+  // Pure date-string arithmetic (no timezone surprises) — used for the
+  // prev/next nav, which just steps one day before start_date or one day
+  // after end_date. That works uniformly for daily/weekly/monthly without
+  // the client needing to know each period's length.
   function shiftDateStr(dateStr, days) {
     const [y, m, d] = dateStr.split('-').map(Number);
     const dt = new Date(Date.UTC(y, m - 1, d));
@@ -505,39 +724,93 @@
   }
 
   async function loadReport() {
+    const el = $('#reportContent');
+    el.innerHTML = '<p class="empty-state">Loading…</p>';
     try {
       const data = await apiFetch(`/api/reports?period=${reportState.period}&date=${reportState.anchorDate}`);
-      if (!data.ok) return;
+      if (!data.ok) {
+        el.innerHTML = `<p class="empty-state">${escapeHtml(data.error || 'Could not load report.')}</p>`;
+        return;
+      }
       lastReportData = data;
       renderReport(data);
-    } catch (e) {}
+    } catch (e) { /* handled by apiFetch */ }
   }
 
   function renderReport(data) {
     $('#reportLabel').textContent = data.label;
     $$('.report-period-btn').forEach((b) => b.classList.toggle('active', b.dataset.period === data.period));
 
-    $('#reportStatGrid').innerHTML = `
-      <div class="stat-card">
-        <div class="stat-label">Meal Points</div>
-        <div class="stat-value">${data.total_points}</div>
-        <div class="stat-sub">across ${data.meal_totals.length} people</div>
+    const mealTotals = {};
+    data.meals.forEach((m) => { mealTotals[m.person_name] = (mealTotals[m.person_name] || 0) + m.points; });
+    const mealRows = Object.entries(mealTotals).sort((a, b) => b[1] - a[1]);
+    const maxMeal = mealRows.length ? mealRows[0][1] : 0;
+
+    const expTotals = {};
+    data.expenses.forEach((x) => { expTotals[x.buyer_name] = (expTotals[x.buyer_name] || 0) + x.amount; });
+    const expRows = Object.entries(expTotals).sort((a, b) => b[1] - a[1]);
+    const maxExp = expRows.length ? expRows[0][1] : 0;
+
+    $('#reportContent').innerHTML = `
+      <div class="admin-grid">
+        <div class="stat-card">
+          <div class="stat-label">Meal Points</div>
+          <div class="stat-value">${data.total_points}</div>
+          <div class="stat-sub">across ${mealRows.length} people</div>
+        </div>
+        <div class="stat-card">
+          <div class="stat-label">Total Expenses</div>
+          <div class="stat-value">${data.total_amount.toFixed(2)}</div>
+          <div class="stat-sub">across ${expRows.length} buyers</div>
+        </div>
+        <div class="stat-card">
+          <div class="stat-label">Cost per Point</div>
+          <div class="stat-value">${data.rate_per_point.toFixed(2)}</div>
+          <div class="stat-sub">${escapeHtml(data.start_date)} → ${escapeHtml(data.end_date)}</div>
+        </div>
       </div>
-      <div class="stat-card">
-        <div class="stat-label">Total Expenses</div>
-        <div class="stat-value">${data.total_amount.toFixed(2)}</div>
-        <div class="stat-sub">across ${data.expense_totals.length} buyers</div>
+
+      <div class="report-cols">
+        <div>
+          <h3 class="panel-title">Meal points by person</h3>
+          ${mealRows.length ? `<div class="bar-chart">${mealRows.map(([name, pts]) => `
+            <div class="bar-row">
+              <div class="bar-name">${escapeHtml(name)}</div>
+              <div class="bar-track"><div class="bar-fill" style="width:${maxMeal ? (pts / maxMeal) * 100 : 0}%"></div></div>
+              <div class="bar-value">${pts} pts</div>
+            </div>`).join('')}</div>` : '<p class="empty-state">No meals in this period.</p>'}
+        </div>
+        <div>
+          <h3 class="panel-title">Expenses by buyer</h3>
+          ${expRows.length ? `<div class="bar-chart">${expRows.map(([name, amt]) => `
+            <div class="bar-row">
+              <div class="bar-name">${escapeHtml(name)}</div>
+              <div class="bar-track"><div class="bar-fill" style="width:${maxExp ? (amt / maxExp) * 100 : 0}%"></div></div>
+              <div class="bar-value">${amt.toFixed(2)}</div>
+            </div>`).join('')}</div>` : '<p class="empty-state">No expenses in this period.</p>'}
+        </div>
       </div>
-      <div class="stat-card">
-        <div class="stat-label">Cost per Point</div>
-        <div class="stat-value">${data.rate_per_point.toFixed(2)}</div>
-        <div class="stat-sub">${escapeHtml(data.start_date)} → ${escapeHtml(data.end_date)}</div>
+
+      <div class="report-table-head">Meal entries</div>
+      <div style="overflow-x:auto;">
+        <table class="ledger-table">
+          <thead><tr><th>Date</th><th>Person</th><th>Points</th></tr></thead>
+          <tbody>${data.meals.length ? data.meals.map((m) => `
+            <tr><td class="date-cell" data-label="Date">${escapeHtml(m.entry_date)}</td><td data-label="Person">${escapeHtml(m.person_name)}</td><td data-label="Points"><span class="points-badge">${m.points}</span></td></tr>
+          `).join('') : '<tr><td colspan="3" class="empty-state">No meal entries in this period.</td></tr>'}</tbody>
+        </table>
+      </div>
+
+      <div class="report-table-head">Expense entries</div>
+      <div style="overflow-x:auto;">
+        <table class="ledger-table">
+          <thead><tr><th>Date</th><th>Item</th><th>Amount</th><th>Buyer</th></tr></thead>
+          <tbody>${data.expenses.length ? data.expenses.map((x) => `
+            <tr><td class="date-cell" data-label="Date">${escapeHtml(x.entry_date)}</td><td data-label="Item">${escapeHtml(x.item_name)}</td><td class="num" data-label="Amount">${x.amount.toFixed(2)}</td><td data-label="Buyer">${escapeHtml(x.buyer_name)}</td></tr>
+          `).join('') : '<tr><td colspan="4" class="empty-state">No expense entries in this period.</td></tr>'}</tbody>
+        </table>
       </div>
     `;
-
-    renderMealChart(data.meal_totals, '#reportMealChart');
-    renderExpenseChart(data.expense_totals, '#reportExpenseChart');
-    renderBalances(data.balances, '#reportBalanceRows');
   }
 
   $$('.report-period-btn').forEach((btn) => {
@@ -561,6 +834,10 @@
   $('#reportPrint').addEventListener('click', () => window.print());
   $('#reportExport').addEventListener('click', () => exportReportCsv());
 
+  // Guards against CSV-formula injection (a cell starting with =, +, -, or
+  // @ can execute as a formula when the file is opened in a spreadsheet
+  // app) and quotes any field containing a comma, quote, or newline per
+  // the standard CSV escaping rule.
   function csvSafe(value) {
     let s = String(value == null ? '' : value);
     if (/^[=+\-@]/.test(s)) s = "'" + s;
@@ -572,7 +849,7 @@
     if (!lastReportData) return;
     const d = lastReportData;
     const lines = [
-      `MealTrack admin report,${csvSafe(d.label)}`,
+      `MealTrack report,${csvSafe(d.label)}`,
       `Period,${csvSafe(d.period)}`,
       `Range,${csvSafe(d.start_date)} to ${csvSafe(d.end_date)}`,
       '',
@@ -592,79 +869,11 @@
     const url = URL.createObjectURL(blob);
     const a = document.createElement('a');
     a.href = url;
-    a.download = `mealtrack-admin-${d.period}-${d.anchor_date}.csv`;
+    a.download = `mealtrack-${d.period}-${d.anchor_date}.csv`;
     document.body.appendChild(a);
     a.click();
     document.body.removeChild(a);
     URL.revokeObjectURL(url);
-  }
-
-  async function loadAccessLogs() {
-    try {
-      const data = await apiFetch('/api/admin/access-logs?limit=300');
-      if (!data.ok) return;
-      const list = $('#accessLogList');
-      if (!data.logs.length) { list.innerHTML = '<p class="empty-state">No access events yet.</p>'; return; }
-      list.innerHTML = data.logs.map((log) => `
-        <div class="log-row">
-          <span style="font-family:var(--font-mono);font-size:11.5px;color:var(--ink-700);">${escapeHtml(log.ts)}</span>
-          <span class="event-tag ${eventStyle(log.event)}">${escapeHtml(log.event)}</span>
-          <span class="device-hash">${escapeHtml(log.device_hash)}</span>
-          <span style="font-family:var(--font-mono);font-size:11px;color:var(--ink-700);text-align:right;">${escapeHtml(log.ip_address || '')}</span>
-        </div>
-      `).join('');
-    } catch (e) {}
-  }
-
-  async function loadAuditLogs() {
-    try {
-      const data = await apiFetch('/api/admin/audit-logs?limit=300');
-      if (!data.ok) return;
-      const list = $('#auditLogList');
-      if (!data.logs.length) { list.innerHTML = '<p class="empty-state">No edits or deletes yet.</p>'; return; }
-      list.innerHTML = data.logs.map((log) => {
-        const actionClass = log.action === 'delete' ? 'fail' : log.action === 'update' ? 'warn' : 'ok';
-        let diff = '';
-        if (log.action === 'create') {
-          diff = `<span class="diff-after">${escapeHtml(log.after_data)}</span>`;
-        } else if (log.action === 'delete') {
-          diff = `<span class="diff-before">${escapeHtml(log.before_data)}</span>`;
-        } else {
-          diff = `<span class="diff-before">${escapeHtml(log.before_data)}</span> → <span class="diff-after">${escapeHtml(log.after_data)}</span>`;
-        }
-        return `
-          <div class="log-row audit-row">
-            <span style="font-family:var(--font-mono);font-size:11.5px;color:var(--ink-700);">${escapeHtml(log.ts)}</span>
-            <span class="event-tag ${actionClass}">${escapeHtml(log.action)}</span>
-            <span style="font-size:12px;font-weight:600;">${escapeHtml(log.entity_type)} #${log.entity_id}</span>
-            <span class="diff-view">${diff}</span>
-            <span style="font-size:12px;color:var(--ink-700);text-align:right;">${escapeHtml(log.actor_name || '')}</span>
-          </div>
-        `;
-      }).join('');
-    } catch (e) {}
-  }
-
-  async function loadSessions() {
-    try {
-      const data = await apiFetch('/api/admin/sessions');
-      if (!data.ok) return;
-      const list = $('#sessionList');
-      if (!data.sessions.length) { list.innerHTML = '<p class="empty-state">No sessions yet.</p>'; return; }
-      list.innerHTML = data.sessions.map((s) => {
-        const isExpired = new Date(s.expires_at.replace('Z','')) < new Date();
-        const status = s.revoked ? 'fail' : isExpired ? 'neutral' : 'ok';
-        const statusText = s.revoked ? 'revoked' : isExpired ? 'expired' : 'active';
-        return `
-          <div class="log-row">
-            <span style="font-family:var(--font-mono);font-size:11.5px;color:var(--ink-700);">${escapeHtml(s.created_at)}</span>
-            <span class="event-tag ${status}">${statusText}${s.is_admin ? ' · admin' : ''}</span>
-            <span class="device-hash">${escapeHtml(s.token)}</span>
-            <span style="font-family:var(--font-mono);font-size:11px;color:var(--ink-700);text-align:right;">${escapeHtml(s.device_hash)}</span>
-          </div>
-        `;
-      }).join('');
-    } catch (e) {}
   }
 
   // ---------------- Boot ----------------
@@ -673,8 +882,8 @@
     if (state.token && state.expiresAt > Date.now()) {
       enterApp();
     } else {
-      sessionStorage.removeItem('mt_admin_token');
-      sessionStorage.removeItem('mt_admin_expires_at');
+      sessionStorage.removeItem('mt_token');
+      sessionStorage.removeItem('mt_expires_at');
     }
   })();
 })();
