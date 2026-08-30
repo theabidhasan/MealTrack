@@ -16,6 +16,8 @@
   const $ = (sel) => document.querySelector(sel);
   const $$ = (sel) => Array.from(document.querySelectorAll(sel));
 
+  const haptic = (pattern) => { if (window.mtHaptic) window.mtHaptic(pattern); };
+
   const gate = $('#gate');
   const app = $('#app');
   const gateError = $('#gateError');
@@ -26,6 +28,7 @@
     toast.textContent = msg;
     toast.classList.toggle('error', isError);
     toast.classList.add('show');
+    haptic(isError ? [12, 40, 12] : 10);
     setTimeout(() => toast.classList.remove('show'), 2600);
   }
 
@@ -94,6 +97,7 @@
     keypadEl.addEventListener('click', (e) => {
       const btn = e.target.closest('button');
       if (!btn) return;
+      haptic(8);
       if (btn.dataset.key !== undefined) push(btn.dataset.key);
       else if (btn.dataset.action === 'clear') clear();
       else if (btn.dataset.action === 'back') backspace();
@@ -224,6 +228,8 @@
 
   $$('.tab').forEach((tab) => {
     tab.addEventListener('click', () => {
+      if (tab.classList.contains('active')) return;
+      haptic(10);
       $$('.tab').forEach((t) => t.classList.remove('active'));
       $$('.view').forEach((v) => v.classList.remove('active'));
       tab.classList.add('active');
