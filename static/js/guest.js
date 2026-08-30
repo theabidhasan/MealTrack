@@ -72,8 +72,12 @@
         enterApp();
       } else if (res.status === 429) {
         shakeError(pinDots, gateError, data.message || 'Too many attempts. Try again shortly.');
-      } else {
+      } else if (data.error === 'invalid_guest_pin') {
         shakeError(pinDots, gateError, 'Incorrect guest PIN.');
+      } else {
+        // A 500 (e.g. Mongo/connection failure) is not "wrong PIN" — see
+        // the matching fix in app.js's submitPin for the full rationale.
+        shakeError(pinDots, gateError, data.message || 'Server error — check your connection and try again.');
       }
     } catch (e) {
       shakeError(pinDots, gateError, 'Connection error. Try again.');
