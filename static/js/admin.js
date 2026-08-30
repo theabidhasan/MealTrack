@@ -84,9 +84,17 @@
    * wireKeypad for the fuller version of this fix (it also unifies the
    * step-up modal's keypad, which this file doesn't have).
    */
-  function wireKeypad(keypadEl, dotsEl, maxLen, onComplete, isActive) {
+  function wireKeypad(keypadEl, dotsEl, maxLen, onComplete, isActive, hiddenInputEl) {
     let buffer = '';
-    function update() { renderPinDots(buffer, dotsEl); }
+    function update() {
+      renderPinDots(buffer, dotsEl);
+      // Bug fix: the hidden #pinInput exists purely to summon a phone's
+      // numeric keyboard on focus, but nothing ever read back what was
+      // typed into it — see the matching fix in app.js's wireKeypad for
+      // the full writeup. Mirroring its value to the buffer (and back,
+      // via the 'input' listener below) makes real keyboard input work.
+      if (hiddenInputEl) hiddenInputEl.value = buffer;
+    }
     function push(digit) {
       if (buffer.length >= maxLen) return;
       buffer += digit;
@@ -94,6 +102,7 @@
       if (buffer.length === maxLen) {
         const pin = buffer;
         buffer = '';
+        update();
         onComplete(pin);
       }
     }
@@ -115,12 +124,32 @@
       else if (e.key === 'Backspace') backspace();
       else if (e.key === 'Escape') clear();
     });
+
+    if (hiddenInputEl) {
+      hiddenInputEl.addEventListener('input', () => {
+        const digits = hiddenInputEl.value.replace(/[^0-9]/g, '').slice(0, maxLen);
+        buffer = digits;
+        if (hiddenInputEl.value !== digits) hiddenInputEl.value = digits;
+        renderPinDots(buffer, dotsEl);
+        if (buffer.length === maxLen) {
+          const pin = buffer;
+          buffer = '';
+          hiddenInputEl.value = '';
+          onComplete(pin);
+        }
+      });
+    }
+
+    return {
+      reset: clear,
+      focusHidden: () => { if (hiddenInputEl) hiddenInputEl.focus(); },
+    };
   }
 
-  wireKeypad($('#keypad'), pinDots, 6, (pin) => {
+  const mainKeypadCtl = wireKeypad($('#keypad'), pinDots, 6, (pin) => {
     gateError.textContent = '';
     submitAdminPin(pin);
-  }, () => gate.style.display !== 'none');
+  }, () => gate.style.display !== 'none', $('#pinInput'));
 
   // ---------------- Session lifecycle ----------------
 
@@ -138,6 +167,7 @@
     sessionStorage.removeItem('mt_admin_token');
     sessionStorage.removeItem('mt_admin_expires_at');
     if (message) gateError.textContent = message;
+    try { mainKeypadCtl.focusHidden(); } catch (e) {}
   }
 
   let timerInterval = null;
@@ -301,7 +331,7 @@
   function renderMealChart(totals, targetSel = '#mealChart') {
     const el = $(targetSel);
     if (!totals.length) { el.innerHTML = '<p class="empty-state">No meal data yet.</p>'; return; }
-    const max = Math.max(...totals.map((t) => t.total_points));
+    const max = Math.max(...totals.map((t) => t.total_points)) || 1;
     el.innerHTML = totals.map((t) => `
       <div class="bar-row">
         <div class="bar-name">${escapeHtml(t.person_name)}</div>
@@ -314,7 +344,7 @@
   function renderExpenseChart(totals, targetSel = '#expenseChart') {
     const el = $(targetSel);
     if (!totals.length) { el.innerHTML = '<p class="empty-state">No expense data yet.</p>'; return; }
-    const max = Math.max(...totals.map((t) => t.total_spent));
+    const max = Math.max(...totals.map((t) => t.total_spent)) || 1;
     el.innerHTML = totals.map((t) => `
       <div class="bar-row">
         <div class="bar-name">${escapeHtml(t.buyer_name)}</div>
@@ -681,6 +711,7 @@
     } else {
       sessionStorage.removeItem('mt_admin_token');
       sessionStorage.removeItem('mt_admin_expires_at');
+      try { mainKeypadCtl.focusHidden(); } catch (e) {}
     }
   })();
 })();
