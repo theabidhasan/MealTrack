@@ -145,7 +145,7 @@
       <div style="overflow-x:auto;">
         <table class="ledger-table">
           <thead>
-            <tr><th>Date</th><th>Item</th><th>Amount</th><th>Buyer</th><th></th></tr>
+            <tr><th>Date</th><th>Item</th><th class="num">Amount</th><th>Buyer</th><th></th></tr>
           </thead>
           <tbody id="expenseRows">
             <tr><td colspan="5" class="empty-state">Loading…</td></tr>
@@ -187,6 +187,23 @@
       </div>
 
       <div id="reportContent"><p class="empty-state">Loading…</p></div>
+    </div>
+  </div>
+</div>
+
+<!-- Confirm-name modal (required before any edit/delete) -->
+<div class="modal-backdrop" id="actorModal">
+  <div class="modal">
+    <h3 class="modal-title" id="actorModalTitle">Who's doing this?</h3>
+    <p class="modal-sub" id="actorModalSub">Type your name to edit or delete this entry.</p>
+    <div class="field" style="margin-bottom:4px;">
+      <label for="actorNameInput">Your name</label>
+      <input type="text" id="actorNameInput" placeholder="e.g. Rafi" autocomplete="off">
+    </div>
+    <p class="gate-error" id="actorModalError"></p>
+    <div class="modal-actions">
+      <button class="btn-secondary" id="actorCancel">Cancel</button>
+      <button class="btn-primary" id="actorConfirm">Continue</button>
     </div>
   </div>
 </div>
