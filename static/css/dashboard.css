@@ -45,13 +45,16 @@
   margin-bottom: 20px;
 }
 .stat-card {
-  background: linear-gradient(180deg, var(--obsidian-2), var(--obsidian));
-  border: 1px solid var(--hairline);
+  background: var(--glass-bg);
+  -webkit-backdrop-filter: blur(var(--glass-blur)) saturate(160%);
+  backdrop-filter: blur(var(--glass-blur)) saturate(160%);
+  border: 1px solid var(--glass-border);
   border-radius: var(--radius);
   padding: 18px 18px 16px;
-  transition: transform 0.15s var(--ease), border-color 0.15s var(--ease);
+  box-shadow: var(--shadow-1);
+  transition: transform 0.25s var(--ease-spring), border-color 0.15s var(--ease), box-shadow 0.2s var(--ease);
 }
-.stat-card:hover { transform: translateY(-2px); border-color: var(--hairline-2); }
+.stat-card:hover { transform: translateY(-3px); border-color: var(--hairline-2); box-shadow: var(--shadow-2); }
 .stat-label {
   font-size: 11px;
   text-transform: uppercase;
