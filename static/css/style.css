@@ -619,6 +619,7 @@ button { font-family: inherit; }
   padding: 0 10px 10px;
   border-bottom: 1px solid var(--hairline);
 }
+.ledger-table th.num { text-align: right; }
 .ledger-table td {
   padding: 11px 10px;
   border-bottom: 1px solid var(--hairline);
@@ -626,7 +627,7 @@ button { font-family: inherit; }
 }
 .ledger-table tbody tr { transition: background 0.12s var(--ease); }
 .ledger-table tbody tr:hover { background: rgba(246,243,234,0.025); }
-.ledger-table td.num { font-family: var(--font-mono); text-align: right; }
+.ledger-table td.num { font-family: var(--font-mono); text-align: right; font-weight: 700; font-size: 14.5px; }
 .ledger-table td.date-cell { font-family: var(--font-mono); color: var(--ink-700); white-space: nowrap; }
 .empty-state { color: var(--ink-500); text-align: center; padding: 22px 10px !important; font-style: italic; }
 
@@ -676,7 +677,7 @@ button { font-family: inherit; }
 }
 .total-cell:hover { transform: translateY(-3px); border-color: var(--hairline-2); box-shadow: var(--shadow-1); }
 .total-cell .label { font-size: 11px; color: var(--ink-500); margin-bottom: 4px; }
-.total-cell .value { font-family: var(--font-mono); font-size: 15px; color: var(--ember-bright); }
+.total-cell .value { font-family: var(--font-mono); font-size: 16px; font-weight: 700; color: var(--ember-bright); }
 
 /* Balance pills, shared by admin + guest */
 .balance-pill {
