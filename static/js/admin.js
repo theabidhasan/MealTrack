@@ -596,6 +596,7 @@
   });
   $('#reportPrint').addEventListener('click', () => window.print());
   $('#reportExport').addEventListener('click', () => exportReportCsv());
+  $('#reportBazarPdf').addEventListener('click', () => printBazarReport());
 
   function csvSafe(value) {
     let s = String(value == null ? '' : value);
@@ -701,6 +702,205 @@
         `;
       }).join('');
     } catch (e) {}
+  }
+
+  // ---------------- Bazar & Meal Hisab report (Bengali, print-to-PDF) ----------------
+  // Builds a self-contained HTML document that replicates a traditional
+  // household "বাজার ও মিল হিসাব" (bazar & meal accounting) report — full
+  // Bengali labels, per-member settlement, and the two detailed logs — then
+  // opens it in a new tab and hands off to the browser's native
+  // print-to-PDF (window.print()). Kept self-contained (own <style>, own
+  // Google Fonts link for Noto Sans Bengali) so it never depends on / never
+  // disturbs the app's own @media print rules used by the plain "Print"
+  // button above.
+
+  function fmtTaka(n) {
+    const v = Math.round((n || 0) * 100) / 100;
+    const opts = Number.isInteger(v)
+      ? { maximumFractionDigits: 0 }
+      : { minimumFractionDigits: 2, maximumFractionDigits: 2 };
+    return '৳' + v.toLocaleString('en-US', opts);
+  }
+
+  // Greedy min-transaction settle-up: works for any number of members, and
+  // reduces to the simple "A will give B" line for the common 2-person case.
+  function computeSettlements(balances) {
+    const creditors = balances.filter((b) => b.net > 0.004)
+      .map((b) => ({ name: b.name, amt: b.net })).sort((a, b) => b.amt - a.amt);
+    const debtors = balances.filter((b) => b.net < -0.004)
+      .map((b) => ({ name: b.name, amt: -b.net })).sort((a, b) => b.amt - a.amt);
+    const settlements = [];
+    let i = 0, j = 0;
+    while (i < debtors.length && j < creditors.length) {
+      const pay = Math.min(debtors[i].amt, creditors[j].amt);
+      settlements.push({ from: debtors[i].name, to: creditors[j].name, amount: pay });
+      debtors[i].amt -= pay;
+      creditors[j].amt -= pay;
+      if (debtors[i].amt <= 0.004) i++;
+      if (creditors[j].amt <= 0.004) j++;
+    }
+    return settlements;
+  }
+
+  function buildBazarReportHtml(data) {
+    const meals = [...data.meals].sort((a, b) =>
+      a.entry_date < b.entry_date ? -1 : a.entry_date > b.entry_date ? 1 : a.id - b.id);
+    const expenses = [...data.expenses].sort((a, b) =>
+      a.entry_date < b.entry_date ? -1 : a.entry_date > b.entry_date ? 1 : a.id - b.id);
+    const people = data.meal_totals.map((m) => m.person_name);
+
+    const byDate = new Map();
+    meals.forEach((m) => {
+      if (!byDate.has(m.entry_date)) byDate.set(m.entry_date, {});
+      const row = byDate.get(m.entry_date);
+      row[m.person_name] = (row[m.person_name] || 0) + m.points;
+    });
+    const dates = [...byDate.keys()].sort();
+
+    const settlements = computeSettlements(data.balances);
+    const settlementLines = settlements.length
+      ? settlements.map((s) => `${escapeHtml(s.from)} ${escapeHtml(s.to)}-কে দেবে ${fmtTaka(s.amount)}`)
+      : ['সব হিসাব মিটে গেছে'];
+
+    const generatedOn = new Date().toLocaleDateString('en-GB', { day: '2-digit', month: 'long', year: 'numeric' });
+
+    const memberRows = data.balances.map((b) => `
+      <tr>
+        <td>${escapeHtml(b.name)}</td>
+        <td class="num">${b.points}</td>
+        <td class="num">${fmtTaka(b.owed_for_meals)}</td>
+        <td class="num">${fmtTaka(b.spent)}</td>
+        <td class="num">${b.net >= 0 ? `পাবে ${fmtTaka(Math.abs(b.net))}` : `দেবে ${fmtTaka(Math.abs(b.net))}`}</td>
+      </tr>`).join('');
+
+    const expenseRows = expenses.map((x, idx) => `
+      <tr>
+        <td class="num">${idx + 1}</td>
+        <td>${escapeHtml(x.entry_date)}</td>
+        <td>${escapeHtml(x.item_name)}</td>
+        <td class="num">${fmtTaka(x.amount)}</td>
+        <td>${escapeHtml(x.buyer_name)}</td>
+      </tr>`).join('');
+
+    const dailyRows = dates.map((d, idx) => {
+      const row = byDate.get(d);
+      const total = people.reduce((s, p) => s + (row[p] || 0), 0);
+      return `
+      <tr>
+        <td class="num">${idx + 1}</td>
+        <td>${escapeHtml(d)}</td>
+        ${people.map((p) => `<td class="num">${row[p] || 0}</td>`).join('')}
+        <td class="num"><strong>${total}</strong></td>
+      </tr>`;
+    }).join('');
+
+    const dailyTotalsPerPerson = people.map((p) => {
+      const found = data.meal_totals.find((m) => m.person_name === p);
+      return found ? found.total_points : 0;
+    });
+
+    return `<!DOCTYPE html>
+<html lang="bn">
+<head>
+<meta charset="UTF-8">
+<title>বাজার ও মিল হিসাব রিপোর্ট — ${escapeHtml(data.label)}</title>
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link href="https://fonts.googleapis.com/css2?family=Noto+Sans+Bengali:wght@400;500;600;700&display=swap" rel="stylesheet">
+<style>
+  * { box-sizing: border-box; }
+  body {
+    font-family: 'Noto Sans Bengali', 'Hind Siliguri', 'SolaimanLipi', Arial, sans-serif;
+    color: #16181d;
+    margin: 28px 36px;
+    font-size: 13px;
+    line-height: 1.55;
+  }
+  h1 { font-size: 20px; margin: 0 0 4px; text-align: center; }
+  .sub { text-align: center; color: #555; margin: 0 0 18px; font-size: 12.5px; }
+  .summary { display: flex; justify-content: center; gap: 26px; margin: 0 0 22px; flex-wrap: wrap; }
+  .summary div { text-align: center; border: 1px solid #ddd; border-radius: 8px; padding: 8px 18px; min-width: 130px; }
+  .summary .label { font-size: 11px; color: #666; margin-bottom: 4px; }
+  .summary .value { font-size: 16px; font-weight: 700; }
+  h2 { font-size: 14.5px; border-bottom: 2px solid #333; padding-bottom: 4px; margin: 26px 0 10px; }
+  table { width: 100%; border-collapse: collapse; margin-bottom: 6px; }
+  th, td { border: 1px solid #ccc; padding: 5px 8px; font-size: 12px; text-align: left; }
+  th { background: #f2f2f2; }
+  td.num, th.num { text-align: right; }
+  tfoot td { font-weight: 700; background: #f7f7f7; }
+  .settlement { text-align: center; font-weight: 700; font-size: 13.5px; margin: 10px 0 24px; }
+  .settlement div { margin: 2px 0; }
+  footer { margin-top: 26px; padding-top: 10px; border-top: 1px solid #ccc; font-size: 10.5px; color: #555; }
+  @media print {
+    body { margin: 10mm 12mm; }
+    h2 { break-after: avoid; }
+    tr { break-inside: avoid; }
+  }
+</style>
+</head>
+<body>
+  <h1>বাজার ও মিল হিসাব রিপোর্ট</h1>
+  <p class="sub">${escapeHtml(data.label)} • তৈরি হয়েছে: ${generatedOn}</p>
+
+  <div class="summary">
+    <div><div class="label">মোট বাজার খরচ</div><div class="value">${fmtTaka(data.total_amount)}</div></div>
+    <div><div class="label">মোট মিল সংখ্যা</div><div class="value">${data.total_points}</div></div>
+    <div><div class="label">মিলরেট (প্রতি মিল)</div><div class="value">${fmtTaka(data.rate_per_point)}</div></div>
+  </div>
+
+  <h2>ব্যক্তিভিত্তিক হিসাব</h2>
+  <table>
+    <thead><tr><th>নাম</th><th class="num">মোট মিল</th><th class="num">মিলের মূল্য (যা খেয়েছে)</th><th class="num">বাজার করেছে (যা খরচ করেছে)</th><th class="num">নীট হিসাব</th></tr></thead>
+    <tbody>${memberRows || '<tr><td colspan="5">কোনো তথ্য নেই</td></tr>'}</tbody>
+  </table>
+  <div class="settlement">
+    <div>চূড়ান্ত মীমাংসা:</div>
+    ${settlementLines.map((l) => `<div>${l}</div>`).join('')}
+  </div>
+
+  <h2>বাজার খরচের বিস্তারিত তালিকা (${expenses.length} এন্ট্রি)</h2>
+  <table>
+    <thead><tr><th class="num">#</th><th>তারিখ</th><th>পণ্য</th><th class="num">খরচ</th><th>কে করেছে</th></tr></thead>
+    <tbody>${expenseRows || '<tr><td colspan="5">কোনো খরচ নেই</td></tr>'}</tbody>
+    <tfoot><tr><td colspan="3">সর্বমোট</td><td class="num">${fmtTaka(data.total_amount)}</td><td></td></tr></tfoot>
+  </table>
+
+  <h2>দৈনিক মিল সংখ্যা (${dates.length} দিন)</h2>
+  <table>
+    <thead><tr><th class="num">#</th><th>তারিখ</th>${people.map((p) => `<th class="num">${escapeHtml(p)}</th>`).join('')}<th class="num">দিনের মোট</th></tr></thead>
+    <tbody>${dailyRows || `<tr><td colspan="${people.length + 3}">কোনো মিল এন্ট্রি নেই</td></tr>`}</tbody>
+    <tfoot><tr><td colspan="2">সর্বমোট</td>${dailyTotalsPerPerson.map((t) => `<td class="num">${t}</td>`).join('')}<td class="num">${data.total_points}</td></tr></tfoot>
+  </table>
+
+  <footer>
+    হিসাবের নিয়ম: মিলরেট = মোট বাজার খরচ ÷ মোট মিল সংখ্যা। প্রতিটি ব্যক্তির প্রাপ্য/দেনা = (তার বাজার খরচ) − (তার মিল সংখ্যা × মিলরেট)। রিপোর্ট MealTrack থেকে স্বয়ংক্রিয়ভাবে তৈরি করা হয়েছে।
+  </footer>
+
+  <script>
+    window.onload = function () {
+      if (document.fonts && document.fonts.ready) {
+        document.fonts.ready.then(function () { window.print(); });
+      } else {
+        window.print();
+      }
+    };
+    window.onafterprint = function () { window.close(); };
+  <\/script>
+</body>
+</html>`;
+  }
+
+  function printBazarReport() {
+    if (!lastReportData) return;
+    const html = buildBazarReportHtml(lastReportData);
+    const win = window.open('', '_blank');
+    if (!win) {
+      alert('পপ-আপ ব্লক করা হয়েছে। এই সাইটের জন্য পপ-আপ অনুমতি দিয়ে আবার চেষ্টা করুন।');
+      return;
+    }
+    win.document.open();
+    win.document.write(html);
+    win.document.close();
   }
 
   // ---------------- Boot ----------------
