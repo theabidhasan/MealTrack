@@ -57,6 +57,7 @@ Zero-trust notes (unchanged in spirit from the SQL version):
 """
 
 import os
+import re
 import threading
 from datetime import datetime, timedelta, timezone
 
@@ -143,6 +144,7 @@ def init_db():
     # on a real server, since exactly one index is allowed on that field.)
     d.sessions.create_index("token", unique=True)
     d.sessions.create_index("expires_at")
+    d.budgets.create_index("person_name", unique=True)
     d.rate_limit_events.create_index([("bucket", ASCENDING), ("rl_key", ASCENDING), ("ts", ASCENDING)])
     # TTL index: Mongo's background task auto-deletes rows once
     # `created_at` (a real BSON date, required for TTL) is 6 hours old —
@@ -190,6 +192,30 @@ def list_meals_in_range(start_date, end_date):
         "deleted": 0,
         "entry_date": {"$gte": start_date, "$lte": end_date},
     }).sort([("entry_date", DESCENDING), ("id", DESCENDING)])
+    return [_clean(m) for m in cur]
+
+
+def search_meals(q=None, person=None, start_date=None, end_date=None):
+    """Filtered variant of list_meals for the search/filter UI. All filters
+    are optional and AND together; omitted ones are skipped rather than
+    matched-against so callers don't have to know Mongo's query syntax.
+    `q` does a case-insensitive substring match against person_name (kept
+    separate from `person`, which is an exact match used by the per-person
+    quick-filter chips)."""
+    d = _d()
+    query = {"deleted": 0}
+    if person:
+        query["person_name"] = person  # exact match (quick-filter chip) takes priority over free-text q
+    elif q:
+        query["person_name"] = {"$regex": re.escape(q), "$options": "i"}
+    if start_date or end_date:
+        date_filter = {}
+        if start_date:
+            date_filter["$gte"] = start_date
+        if end_date:
+            date_filter["$lte"] = end_date
+        query["entry_date"] = date_filter
+    cur = d.meals.find(query).sort([("entry_date", DESCENDING), ("id", DESCENDING)])
     return [_clean(m) for m in cur]
 
 
@@ -251,6 +277,29 @@ def list_expenses_in_range(start_date, end_date):
     return [_clean(x) for x in cur]
 
 
+def search_expenses(q=None, person=None, start_date=None, end_date=None):
+    """Filtered variant of list_expenses. `q` matches against item_name OR
+    buyer_name (an expense search is as likely to be "find the rice
+    purchase" as "find what Karim bought"); `person` is an exact
+    buyer_name match for the quick-filter chips, same as search_meals."""
+    d = _d()
+    query = {"deleted": 0}
+    if person:
+        query["buyer_name"] = person
+    elif q:
+        pattern = {"$regex": re.escape(q), "$options": "i"}
+        query["$or"] = [{"item_name": pattern}, {"buyer_name": pattern}]
+    if start_date or end_date:
+        date_filter = {}
+        if start_date:
+            date_filter["$gte"] = start_date
+        if end_date:
+            date_filter["$lte"] = end_date
+        query["entry_date"] = date_filter
+    cur = d.expenses.find(query).sort([("entry_date", DESCENDING), ("id", DESCENDING)])
+    return [_clean(x) for x in cur]
+
+
 def insert_expense(item_name, amount, buyer_name, entry_date, created_at):
     d = _d()
     new_id = _next_id("expenses")
@@ -284,6 +333,38 @@ def update_expense(expense_id, item_name, amount, buyer_name, entry_date, update
 def soft_delete_expense(expense_id, updated_at):
     d = _d()
     d.expenses.update_one({"id": expense_id}, {"$set": {"deleted": 1, "updated_at": updated_at}})
+
+
+# ---------------------------------------------------------------------------
+# Budgets — one document per person_name, upserted. Not a ledger/history
+# collection like meals/expenses (no soft-delete, no audit trail needed):
+# a budget cap is a current setting, not an event, so overwriting it in
+# place is the correct model, same way a thermostat setpoint isn't logged
+# as a new row every time you nudge it.
+# ---------------------------------------------------------------------------
+
+def list_budgets():
+    d = _d()
+    return [_clean(b) for b in d.budgets.find({})]
+
+
+def get_budget(person_name):
+    d = _d()
+    return _clean(d.budgets.find_one({"person_name": person_name}))
+
+
+def upsert_budget(person_name, monthly_cap, updated_at):
+    d = _d()
+    d.budgets.update_one(
+        {"person_name": person_name},
+        {"$set": {"person_name": person_name, "monthly_cap": monthly_cap, "updated_at": updated_at}},
+        upsert=True,
+    )
+
+
+def delete_budget(person_name):
+    d = _d()
+    d.budgets.delete_one({"person_name": person_name})
 
 
 # ---------------------------------------------------------------------------
