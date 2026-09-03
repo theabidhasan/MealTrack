@@ -427,7 +427,17 @@ def valid_date_str(s):
 @app.route("/api/meals", methods=["GET"])
 @require_session()
 def list_meals():
-    return jsonify({"ok": True, "meals": db.list_meals()})
+    q = (request.args.get("q") or "").strip()[:MAX_NAME_LEN]
+    person = (request.args.get("person") or "").strip()[:MAX_NAME_LEN]
+    start_date = request.args.get("start_date") or ""
+    end_date = request.args.get("end_date") or ""
+    if start_date and not valid_date_str(start_date):
+        return jsonify({"ok": False, "error": "start_date must be YYYY-MM-DD"}), 400
+    if end_date and not valid_date_str(end_date):
+        return jsonify({"ok": False, "error": "end_date must be YYYY-MM-DD"}), 400
+    if not (q or person or start_date or end_date):
+        return jsonify({"ok": True, "meals": db.list_meals()})
+    return jsonify({"ok": True, "meals": db.search_meals(q, person, start_date, end_date)})
 
 
 @app.route("/api/meals", methods=["POST"])
@@ -517,7 +527,17 @@ def delete_meal(meal_id):
 @app.route("/api/expenses", methods=["GET"])
 @require_session()
 def list_expenses():
-    return jsonify({"ok": True, "expenses": db.list_expenses()})
+    q = (request.args.get("q") or "").strip()[:MAX_ITEM_LEN]
+    person = (request.args.get("person") or "").strip()[:MAX_NAME_LEN]
+    start_date = request.args.get("start_date") or ""
+    end_date = request.args.get("end_date") or ""
+    if start_date and not valid_date_str(start_date):
+        return jsonify({"ok": False, "error": "start_date must be YYYY-MM-DD"}), 400
+    if end_date and not valid_date_str(end_date):
+        return jsonify({"ok": False, "error": "end_date must be YYYY-MM-DD"}), 400
+    if not (q or person or start_date or end_date):
+        return jsonify({"ok": True, "expenses": db.list_expenses()})
+    return jsonify({"ok": True, "expenses": db.search_expenses(q, person, start_date, end_date)})
 
 
 @app.route("/api/expenses", methods=["POST"])
@@ -595,6 +615,57 @@ def delete_expense(expense_id):
 
     db.log_audit("delete", "expense", expense_id, actor_name(), auth.get_device_hash(),
                  auth.get_client_ip(), before_data=json.dumps(row), after_data=None)
+    return jsonify({"ok": True})
+
+
+# ---------------------------------------------------------------------------
+# Budgets — per-person monthly spending cap. A budget is a current setting
+# (see db.py's upsert_budget docstring), so PUT always upserts by
+# person_name rather than requiring a separate create step.
+# ---------------------------------------------------------------------------
+
+@app.route("/api/budgets", methods=["GET"])
+@require_session(allow_guest=True)
+def list_budgets():
+    return jsonify({"ok": True, "budgets": db.list_budgets()})
+
+
+@app.route("/api/budgets/<person_name>", methods=["PUT"])
+@require_session()
+@require_step_up
+def set_budget(person_name):
+    person_name = str(person_name).strip()[:MAX_NAME_LEN]
+    if not person_name:
+        return jsonify({"ok": False, "error": "person_name required"}), 400
+    data = get_json_body()
+    monthly_cap = data.get("monthly_cap")
+    try:
+        monthly_cap = round(float(monthly_cap), 2)
+    except (TypeError, ValueError):
+        return jsonify({"ok": False, "error": "monthly_cap must be a number"}), 400
+    if monthly_cap < 0 or monthly_cap > MAX_AMOUNT:
+        return jsonify({"ok": False, "error": f"monthly_cap must be between 0 and {MAX_AMOUNT}"}), 400
+
+    before = db.get_budget(person_name)
+    db.upsert_budget(person_name, monthly_cap, db.now_iso())
+    after = {"person_name": person_name, "monthly_cap": monthly_cap}
+    db.log_audit("update", "budget", person_name, actor_name(), auth.get_device_hash(),
+                 auth.get_client_ip(), before_data=json.dumps(before) if before else None,
+                 after_data=json.dumps(after))
+    return jsonify({"ok": True, "budget": after})
+
+
+@app.route("/api/budgets/<person_name>", methods=["DELETE"])
+@require_session()
+@require_step_up
+def remove_budget(person_name):
+    person_name = str(person_name).strip()[:MAX_NAME_LEN]
+    before = db.get_budget(person_name)
+    if before is None:
+        return jsonify({"ok": False, "error": "not_found"}), 404
+    db.delete_budget(person_name)
+    db.log_audit("delete", "budget", person_name, actor_name(), auth.get_device_hash(),
+                 auth.get_client_ip(), before_data=json.dumps(before), after_data=None)
     return jsonify({"ok": True})
 
 
@@ -700,6 +771,78 @@ def build_ledger_analytics(meals=None, expenses=None):
     }
 
 
+def build_notifications():
+    """Computes the current "you should know this" list: who's over (or
+    close to) their monthly budget cap, and who has an unsettled balance
+    with the group. Recomputed fresh on every call rather than stored,
+    since it's cheap (reuses the same month-range + analytics queries the
+    reports page already does) and can never go stale that way — no
+    separate notifications collection to keep in sync with meals/expenses/
+    budgets as those change.
+
+    Thresholds: a "warning" fires at 80% of cap (a nudge before the cap is
+    actually hit), "over_budget" at 100%+. Unsettled-balance notifications
+    only fire above a small deadband (1 taka) so floating-point rounding
+    on an essentially-settled account doesn't generate noise."""
+    budgets = {b["person_name"]: b["monthly_cap"] for b in db.list_budgets()}
+    notifications = []
+
+    if budgets:
+        today = datetime.now(timezone.utc).strftime("%Y-%m-%d")
+        month_start, month_end, month_label = report_period_bounds("monthly", today)
+        month_expenses = db.list_expenses_in_range(month_start, month_end)
+        month_spent = defaultdict(float)
+        for x in month_expenses:
+            month_spent[x["buyer_name"]] += x["amount"]
+
+        for name, cap in budgets.items():
+            if cap <= 0:
+                continue
+            spent = month_spent.get(name, 0)
+            ratio = spent / cap
+            if ratio >= 1:
+                notifications.append({
+                    "type": "over_budget", "severity": "critical", "person_name": name,
+                    "message": f"{name} has spent {fmt_taka(spent)} of a {fmt_taka(cap)} budget for {month_label}.",
+                    "spent": round(spent, 2), "cap": cap,
+                })
+            elif ratio >= 0.8:
+                notifications.append({
+                    "type": "budget_warning", "severity": "warning", "person_name": name,
+                    "message": f"{name} is at {round(ratio * 100)}% of their {month_label} budget ({fmt_taka(spent)} of {fmt_taka(cap)}).",
+                    "spent": round(spent, 2), "cap": cap,
+                })
+
+    for b in build_ledger_analytics()["balances"]:
+        if b["net"] > 1:
+            notifications.append({
+                "type": "unsettled_credit", "severity": "info", "person_name": b["name"],
+                "message": f"{b['name']} is owed {fmt_taka(b['net'])} by the group.",
+                "amount": b["net"],
+            })
+        elif b["net"] < -1:
+            notifications.append({
+                "type": "unsettled_debit", "severity": "info", "person_name": b["name"],
+                "message": f"{b['name']} owes the group {fmt_taka(-b['net'])}.",
+                "amount": b["net"],
+            })
+
+    severity_rank = {"critical": 0, "warning": 1, "info": 2}
+    notifications.sort(key=lambda n: severity_rank[n["severity"]])
+    return notifications
+
+
+def fmt_taka(n):
+    """Server-side mirror of the frontend's fmtTaka() (see app.js) — used
+    only for composing notification message text, so the two don't need
+    to share code, but the ৳-prefixed, comma-grouped format should match
+    what the person sees on screen."""
+    v = round(n, 2)
+    if v == int(v):
+        return f"৳{int(v):,}"
+    return f"৳{v:,.2f}"
+
+
 # ---------------------------------------------------------------------------
 # Reports (daily / weekly / monthly) — available to household, guest, and
 # admin sessions alike, since it's read-only and the underlying ledger is
@@ -756,6 +899,7 @@ def reports():
         "label": label,
         "meals": meals,
         "expenses": expenses,
+        "notifications": build_notifications(),
         **analytics,
     })
 
@@ -767,7 +911,7 @@ def reports():
 @app.route("/api/admin/summary")
 @require_session(require_admin=True)
 def admin_summary():
-    return jsonify({"ok": True, **build_ledger_analytics()})
+    return jsonify({"ok": True, "notifications": build_notifications(), **build_ledger_analytics()})
 
 
 @app.route("/api/admin/access-logs")
@@ -809,7 +953,8 @@ def guest_data():
          "buyer_name": x["buyer_name"], "entry_date": x["entry_date"]}
         for x in db.list_expenses()
     ]
-    return jsonify({"ok": True, "meals": meals, "expenses": expenses, **build_ledger_analytics()})
+    return jsonify({"ok": True, "meals": meals, "expenses": expenses,
+                     "notifications": build_notifications(), **build_ledger_analytics()})
 
 
 if __name__ == "__main__":
