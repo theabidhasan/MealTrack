@@ -557,14 +557,16 @@ button { font-family: inherit; }
 }
 .field input:focus { border-color: var(--ember); box-shadow: 0 0 0 4px var(--ember-dim); outline: none; }
 
-.point-select { display: flex; gap: 8px; }
+.point-select { display: flex; gap: 8px; flex-wrap: wrap; }
 .point-btn {
-  width: 42px; height: 42px;
+  min-width: 42px; height: 42px;
+  padding: 0 8px;
   border-radius: var(--radius-sm);
   border: 1px solid var(--hairline);
   background: rgba(246,243,234,0.02);
   color: var(--ink);
   font-family: var(--font-mono);
+  font-size: 13.5px;
   cursor: pointer;
   transition: background 0.15s var(--ease), border-color 0.15s var(--ease), transform 0.2s var(--ease-spring), box-shadow 0.15s var(--ease);
 }
