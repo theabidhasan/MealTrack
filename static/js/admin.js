@@ -11,6 +11,8 @@
   const state = {
     token: sessionStorage.getItem('mt_admin_token') || null,
     expiresAt: Number(sessionStorage.getItem('mt_admin_expires_at') || 0),
+    budgets: [],
+    notifications: [],
   };
 
   const $ = (sel) => document.querySelector(sel);
@@ -167,6 +169,15 @@
     sessionStorage.removeItem('mt_admin_token');
     sessionStorage.removeItem('mt_admin_expires_at');
     if (message) gateError.textContent = message;
+    // Bug fix: the notification panel is positioned relative to the
+    // header, which is hidden once the app is locked — if it was open
+    // when the session ended, it would otherwise float disconnected
+    // over the gate. See the matching fix in app.js's returnToGate.
+    const notifPanelEl = $('#notifPanel');
+    if (notifPanelEl && !notifPanelEl.hidden) {
+      notifPanelEl.hidden = true;
+      $('#notifBell').setAttribute('aria-expanded', 'false');
+    }
     try { mainKeypadCtl.focusHidden(); } catch (e) {}
   }
 
@@ -291,7 +302,7 @@
   }
 
   async function loadAll() {
-    await Promise.all([loadSummary(), loadAccessLogs(), loadAuditLogs(), loadSessions()]);
+    await Promise.all([loadSummary(), loadAccessLogs(), loadAuditLogs(), loadSessions(), loadBudgets()]);
   }
 
   async function loadSummary() {
@@ -304,7 +315,164 @@
       renderTrendChart(data.meals_by_date, data.expenses_by_date);
       renderExpenseDayChart(data.expenses_by_date_and_buyer);
       renderBalances(data.balances);
+      if (data.notifications) { state.notifications = data.notifications; renderNotifications(); }
     } catch (e) {}
+  }
+
+  // ---------------- Notifications ----------------
+
+  function renderNotifications(animateBadge) {
+    const bell = $('#notifBell');
+    const badge = $('#notifBadge');
+    const list = $('#notifList');
+    if (!bell) return;
+    const count = state.notifications.length;
+    const hasCritical = state.notifications.some((n) => n.severity === 'critical');
+
+    bell.classList.toggle('has-alerts', hasCritical);
+    if (count > 0) {
+      badge.hidden = false;
+      badge.textContent = count > 9 ? '9+' : String(count);
+      if (animateBadge) { badge.classList.remove('pulse'); void badge.offsetWidth; badge.classList.add('pulse'); }
+    } else {
+      badge.hidden = true;
+    }
+
+    if (count === 0) {
+      list.innerHTML = '<p class="empty-state">No notifications.</p>';
+      return;
+    }
+    list.innerHTML = state.notifications.map((n) => `
+      <div class="notif-item ${n.severity}">
+        <span class="notif-dot"></span>
+        <span class="notif-item-text">${escapeHtml(n.message)}</span>
+      </div>
+    `).join('');
+  }
+
+  const notifBell = $('#notifBell');
+  const notifPanel = $('#notifPanel');
+  if (notifBell) {
+    notifBell.addEventListener('click', (e) => {
+      e.stopPropagation();
+      haptic(10);
+      const willOpen = notifPanel.hidden;
+      notifPanel.hidden = !willOpen;
+      notifBell.setAttribute('aria-expanded', String(willOpen));
+    });
+    document.addEventListener('click', (e) => {
+      if (!notifPanel.hidden && !notifPanel.contains(e.target) && e.target !== notifBell) {
+        notifPanel.hidden = true;
+        notifBell.setAttribute('aria-expanded', 'false');
+      }
+    });
+  }
+
+  // ---------------- Budgets ----------------
+
+  async function loadBudgets() {
+    try {
+      const data = await apiFetch('/api/budgets');
+      if (!data.ok) return;
+      state.budgets = data.budgets;
+      await refreshBudgetSpend();
+    } catch (e) {}
+  }
+
+  let budgetMonthSpend = {};
+
+  async function refreshBudgetSpend() {
+    const today = new Date().toISOString().slice(0, 10);
+    const data = await apiFetch(`/api/reports?period=monthly&date=${today}`);
+    if (!data.ok) return;
+    const spend = {};
+    (data.expenses || []).forEach((x) => {
+      spend[x.buyer_name] = (spend[x.buyer_name] || 0) + x.amount;
+    });
+    budgetMonthSpend = spend;
+    renderBudgets();
+  }
+
+  function renderBudgets() {
+    const list = $('#budgetsList');
+    if (!list) return;
+    if (state.budgets.length === 0) {
+      list.innerHTML = '<p class="empty-state">No budgets set. Set one to get warnings before someone overspends.</p>';
+      return;
+    }
+    list.innerHTML = state.budgets.map((b) => {
+      const spent = budgetMonthSpend[b.person_name] || 0;
+      const ratio = b.monthly_cap > 0 ? spent / b.monthly_cap : 0;
+      const pct = Math.min(ratio, 1) * 100;
+      const fillClass = ratio >= 1 ? 'over' : ratio >= 0.8 ? 'warn' : '';
+      return `
+        <div class="budget-row">
+          <div class="budget-row-head">
+            <span class="budget-row-name">${escapeHtml(b.person_name)}</span>
+            <span class="budget-row-figures">
+              ${spent.toFixed(2)} / ${b.monthly_cap.toFixed(2)}
+              <button type="button" class="budget-row-remove" data-action="remove-budget" data-person="${escapeHtml(b.person_name)}" title="Remove budget">✕</button>
+            </span>
+          </div>
+          <div class="budget-track"><div class="budget-fill ${fillClass}" style="width:${pct}%"></div></div>
+        </div>`;
+    }).join('');
+  }
+
+  const budgetsListEl = $('#budgetsList');
+  if (budgetsListEl) {
+    budgetsListEl.addEventListener('click', async (e) => {
+      const btn = e.target.closest('button[data-action="remove-budget"]');
+      if (!btn) return;
+      const person = btn.dataset.person;
+      const data = await apiFetch(`/api/budgets/${encodeURIComponent(person)}`, { method: 'DELETE' });
+      if (data.ok) { showToast('Budget removed'); loadBudgets(); }
+      else showToast(data.error || 'Failed to remove budget', true);
+    });
+  }
+
+  const budgetAddBtn = $('#budgetAddBtn');
+  if (budgetAddBtn) {
+    budgetAddBtn.addEventListener('click', () => {
+      haptic(10);
+      $('#budgetPerson').value = '';
+      $('#budgetCap').value = '';
+      $('#budgetModalError').textContent = '';
+      $('#budgetModal').classList.add('active');
+      $('#budgetPerson').focus();
+    });
+  }
+  const budgetCancelBtn = $('#budgetCancel');
+  if (budgetCancelBtn) {
+    budgetCancelBtn.addEventListener('click', () => $('#budgetModal').classList.remove('active'));
+  }
+  const budgetSaveBtn = $('#budgetSave');
+  if (budgetSaveBtn) {
+    budgetSaveBtn.addEventListener('click', async () => {
+      const person = $('#budgetPerson').value.trim();
+      const cap = Number($('#budgetCap').value);
+      const errEl = $('#budgetModalError');
+      if (!person) { errEl.textContent = 'Enter a person name.'; return; }
+      if (!Number.isFinite(cap) || cap < 0) { errEl.textContent = 'Enter a valid amount.'; return; }
+      errEl.textContent = '';
+      // No requireStepUp wrapper here (unlike app.js) — admin's apiFetch
+      // already transparently prompts for step-up and retries on a 403
+      // step_up_required response (see stepUpAndRetry above), so a plain
+      // call is enough and stays consistent with every other admin
+      // mutation in this file.
+      const data = await apiFetch(`/api/budgets/${encodeURIComponent(person)}`, {
+        method: 'PUT',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ monthly_cap: cap }),
+      });
+      if (data.ok) {
+        showToast('Budget saved');
+        $('#budgetModal').classList.remove('active');
+        loadBudgets();
+      } else {
+        errEl.textContent = data.error || 'Failed to save budget.';
+      }
+    });
   }
 
   function renderStats(data) {
@@ -811,40 +979,76 @@
   * { box-sizing: border-box; }
   body {
     font-family: 'Noto Sans Bengali', 'Hind Siliguri', 'SolaimanLipi', Arial, sans-serif;
-    color: #16181d;
-    margin: 28px 36px;
+    color: #1c2620;
+    background: #fbf6ec;
+    margin: 0;
+    padding: 30px 36px 40px;
     font-size: 13px;
     line-height: 1.55;
   }
-  h1 { font-size: 20px; margin: 0 0 4px; text-align: center; }
-  .sub { text-align: center; color: #555; margin: 0 0 18px; font-size: 12.5px; }
-  .summary { display: flex; justify-content: center; gap: 26px; margin: 0 0 22px; flex-wrap: wrap; }
-  .summary div { text-align: center; border: 1px solid #ddd; border-radius: 8px; padding: 8px 18px; min-width: 130px; }
-  .summary .label { font-size: 11px; color: #666; margin-bottom: 4px; }
-  .summary .value { font-size: 16px; font-weight: 700; }
-  h2 { font-size: 14.5px; border-bottom: 2px solid #333; padding-bottom: 4px; margin: 26px 0 10px; }
-  table { width: 100%; border-collapse: collapse; margin-bottom: 6px; }
-  th, td { border: 1px solid #ccc; padding: 5px 8px; font-size: 12px; text-align: left; }
-  th { background: #f2f2f2; }
-  td.num, th.num { text-align: right; }
-  tfoot td { font-weight: 700; background: #f7f7f7; }
-  .settlement { text-align: center; font-weight: 700; font-size: 13.5px; margin: 10px 0 24px; }
+  .sheet-top {
+    height: 8px;
+    margin: -30px -36px 26px;
+    background: linear-gradient(90deg, #16342b 0%, #a4432c 52%, #d9a552 100%);
+  }
+  h1 {
+    font-size: 21px; margin: 0 0 4px; text-align: center;
+    color: #16342b; letter-spacing: 0.01em;
+  }
+  .sub { text-align: center; color: #6b6154; margin: 0 0 20px; font-size: 12.5px; }
+  .summary { display: flex; justify-content: center; gap: 18px; margin: 0 0 24px; flex-wrap: wrap; }
+  .summary div {
+    text-align: center; border-radius: 10px; padding: 10px 20px; min-width: 138px;
+    background: #ffffff; border: 1px solid #e4dcc8;
+    border-top: 3px solid #d9a552;
+    box-shadow: 0 2px 6px rgba(22,52,43,0.06);
+  }
+  .summary div.spend { border-top-color: #a4432c; }
+  .summary div.meals { border-top-color: #16342b; }
+  .summary .label { font-size: 11px; color: #8a7f6d; margin-bottom: 4px; letter-spacing: 0.02em; }
+  .summary .value { font-size: 17px; font-weight: 700; color: #16342b; }
+  h2 {
+    font-size: 14.5px; margin: 28px 0 10px; padding: 6px 12px;
+    color: #fbf6ec; background: #16342b; border-radius: 6px 6px 0 0;
+    display: inline-block; min-width: 260px;
+  }
+  table { width: 100%; border-collapse: collapse; margin-bottom: 6px; background: #fff; }
+  th, td { border: 1px solid #e4dcc8; padding: 6px 9px; font-size: 12px; text-align: left; }
+  th {
+    background: #eee3c8; color: #16342b; font-weight: 700;
+    text-transform: uppercase; font-size: 10.5px; letter-spacing: 0.03em;
+  }
+  td.num, th.num { text-align: right; font-variant-numeric: tabular-nums; }
+  tbody tr:nth-child(even) td { background: #faf5e8; }
+  tfoot td { font-weight: 700; background: #eee3c8; color: #16342b; }
+  .settlement {
+    text-align: center; font-weight: 700; font-size: 13.5px; margin: 12px 0 26px;
+    background: #fdeee7; border: 1px solid #edc7b6; border-radius: 10px;
+    padding: 12px 16px; color: #7a2f1d;
+  }
+  .settlement > div:first-child { color: #16342b; text-transform: uppercase; font-size: 11px; letter-spacing: 0.04em; margin-bottom: 6px; }
   .settlement div { margin: 2px 0; }
-  footer { margin-top: 26px; padding-top: 10px; border-top: 1px solid #ccc; font-size: 10.5px; color: #555; }
+  footer {
+    margin-top: 30px; padding-top: 12px; border-top: 2px solid #eee3c8;
+    font-size: 10.5px; color: #8a7f6d;
+  }
   @media print {
-    body { margin: 10mm 12mm; }
-    h2 { break-after: avoid; }
+    body { background: #fff; margin: 0; padding: 8mm 12mm 12mm; }
+    .sheet-top { margin: -8mm -12mm 20px; }
+    h2 { break-after: avoid; -webkit-print-color-adjust: exact; print-color-adjust: exact; }
     tr { break-inside: avoid; }
+    * { -webkit-print-color-adjust: exact; print-color-adjust: exact; }
   }
 </style>
 </head>
 <body>
+  <div class="sheet-top"></div>
   <h1>বাজার ও মিল হিসাব রিপোর্ট</h1>
   <p class="sub">${escapeHtml(data.label)} • তৈরি হয়েছে: ${generatedOn}</p>
 
   <div class="summary">
-    <div><div class="label">মোট বাজার খরচ</div><div class="value">${fmtTaka(data.total_amount)}</div></div>
-    <div><div class="label">মোট মিল সংখ্যা</div><div class="value">${data.total_points}</div></div>
+    <div class="spend"><div class="label">মোট বাজার খরচ</div><div class="value">${fmtTaka(data.total_amount)}</div></div>
+    <div class="meals"><div class="label">মোট মিল সংখ্যা</div><div class="value">${data.total_points}</div></div>
     <div><div class="label">মিলরেট (প্রতি মিল)</div><div class="value">${fmtTaka(data.rate_per_point)}</div></div>
   </div>
 
