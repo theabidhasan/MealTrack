@@ -10,8 +10,9 @@
 
 (() => {
   const state = {
-    token: sessionStorage.getItem('mt_guest_token') || null,
+    token: sessionStorage.getaItem('mt_guest_token') || null,
     expiresAt: Number(sessionStorage.getItem('mt_guest_expires_at') || 0),
+    notifications: [],
   };
 
   const $ = (sel) => document.querySelector(sel);
@@ -173,6 +174,14 @@
     sessionStorage.removeItem('mt_guest_token');
     sessionStorage.removeItem('mt_guest_expires_at');
     if (message) gateError.textContent = message;
+    // Bug fix: see the matching fix in app.js's returnToGate — the
+    // notification panel would otherwise float disconnected over the
+    // gate if it was open when the session ended.
+    const notifPanelEl = $('#notifPanel');
+    if (notifPanelEl && !notifPanelEl.hidden) {
+      notifPanelEl.hidden = true;
+      $('#notifBell').setAttribute('aria-expanded', 'false');
+    }
     try { mainKeypadCtl.focusHidden(); } catch (e) {}
   }
 
@@ -237,7 +246,57 @@
       renderMeals(data.meals);
       renderExpenses(data.expenses);
       renderBalances(data.balances);
+      if (data.notifications) { state.notifications = data.notifications; renderNotifications(); }
     } catch (e) { /* handled by apiFetch */ }
+  }
+
+  // ---------------- Notifications (read-only) ----------------
+
+  function renderNotifications(animateBadge) {
+    const bell = $('#notifBell');
+    const badge = $('#notifBadge');
+    const list = $('#notifList');
+    if (!bell) return;
+    const count = state.notifications.length;
+    const hasCritical = state.notifications.some((n) => n.severity === 'critical');
+
+    bell.classList.toggle('has-alerts', hasCritical);
+    if (count > 0) {
+      badge.hidden = false;
+      badge.textContent = count > 9 ? '9+' : String(count);
+      if (animateBadge) { badge.classList.remove('pulse'); void badge.offsetWidth; badge.classList.add('pulse'); }
+    } else {
+      badge.hidden = true;
+    }
+
+    if (count === 0) {
+      list.innerHTML = '<p class="empty-state">No notifications.</p>';
+      return;
+    }
+    list.innerHTML = state.notifications.map((n) => `
+      <div class="notif-item ${n.severity}">
+        <span class="notif-dot"></span>
+        <span class="notif-item-text">${escapeHtml(n.message)}</span>
+      </div>
+    `).join('');
+  }
+
+  const notifBell = $('#notifBell');
+  const notifPanel = $('#notifPanel');
+  if (notifBell) {
+    notifBell.addEventListener('click', (e) => {
+      e.stopPropagation();
+      haptic(10);
+      const willOpen = notifPanel.hidden;
+      notifPanel.hidden = !willOpen;
+      notifBell.setAttribute('aria-expanded', String(willOpen));
+    });
+    document.addEventListener('click', (e) => {
+      if (!notifPanel.hidden && !notifPanel.contains(e.target) && e.target !== notifBell) {
+        notifPanel.hidden = true;
+        notifBell.setAttribute('aria-expanded', 'false');
+      }
+    });
   }
 
   function renderStats(data) {
