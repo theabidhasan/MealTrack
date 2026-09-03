@@ -125,6 +125,56 @@
   --shadow-3: 0 1px 0 var(--glass-highlight) inset, 0 32px 64px -22px rgba(28,35,31,0.22);
 }
 
+/* Midnight — a third, explicitly-chosen theme (never auto-selected from
+   prefers-color-scheme, which only distinguishes light/dark): true OLED
+   black ground instead of --dark's warm charcoal-green, with the ember/
+   rust accents pushed brighter and the glass tint pulled more saturated
+   so surfaces still read as "glass over color" rather than flat panels
+   floating on pure black. Same token names as --dark throughout, so every
+   rule written against var(--void) / var(--glass-bg) / etc. needs no
+   changes to support this theme. */
+:root[data-theme="midnight"] {
+  color-scheme: dark;
+
+  --void:        #000000;
+  --obsidian:    #0a0a0a;
+  --obsidian-2:  #121212;
+  --obsidian-3:  #1a1a1a;
+  --hairline:    rgba(246, 243, 234, 0.08);
+  --hairline-2:  rgba(246, 243, 234, 0.16);
+
+  --ink:         #f6f3ea;
+  --ink-700:     #a8a8a8;
+  --ink-500:     #767676;
+
+  --rust:        #d9502f;
+  --rust-bright: #f26840;
+  --rust-dim:    rgba(217, 80, 47, 0.20);
+  --ember:       #f0b559;
+  --ember-bright:#ffcb7d;
+  --ember-dim:   rgba(240, 181, 89, 0.18);
+  --ok:          #5e9862;
+  --ok-bright:   #7ab87d;
+  --ok-dim:      rgba(94, 152, 98, 0.20);
+  --warn:        #d9a13f;
+  --warn-dim:    rgba(217, 161, 63, 0.20);
+  --fail:        #d9502f;
+  --fail-dim:    rgba(217, 80, 47, 0.20);
+
+  --bg-glow-1: rgba(240,181,89,0.09);
+  --bg-glow-2: rgba(217,80,47,0.11);
+
+  --glass-bg:        rgba(255, 255, 255, 0.045);
+  --glass-bg-strong: rgba(255, 255, 255, 0.075);
+  --glass-border:    rgba(246, 243, 234, 0.14);
+  --glass-highlight: rgba(255, 255, 255, 0.06);
+  --glass-blur: 26px;
+
+  --shadow-1: 0 1px 0 var(--glass-highlight) inset, 0 8px 20px -14px rgba(0,0,0,0.8);
+  --shadow-2: 0 1px 0 var(--glass-highlight) inset, 0 20px 40px -20px rgba(0,0,0,0.85);
+  --shadow-3: 0 1px 0 var(--glass-highlight) inset, 0 32px 64px -22px rgba(0,0,0,0.9);
+}
+
 /* …or inherited from the OS, when the user hasn't picked one explicitly */
 @media (prefers-color-scheme: light) {
   :root:not([data-theme]) {
@@ -440,9 +490,12 @@ button { font-family: inherit; }
 .theme-toggle:hover { color: var(--ember); border-color: var(--ember); background: var(--ember-dim); }
 .theme-toggle:active { transform: scale(0.88) rotate(-14deg); }
 .theme-toggle svg { display: block; transition: opacity 0.15s var(--ease); }
-.theme-toggle .icon-moon { display: none; }
+.theme-toggle .icon-moon,
+.theme-toggle .icon-midnight { display: none; }
 :root[data-theme="light"] .theme-toggle .icon-sun { display: none; }
 :root[data-theme="light"] .theme-toggle .icon-moon { display: block; }
+:root[data-theme="midnight"] .theme-toggle .icon-sun { display: none; }
+:root[data-theme="midnight"] .theme-toggle .icon-midnight { display: block; }
 @media (prefers-color-scheme: light) {
   :root:not([data-theme]) .theme-toggle .icon-sun { display: none; }
   :root:not([data-theme]) .theme-toggle .icon-moon { display: block; }
@@ -504,6 +557,58 @@ button { font-family: inherit; }
 .view { display: none; animation: fadeIn var(--dur-slow) var(--ease-spring); }
 .view.active { display: block; }
 @keyframes fadeIn { from { opacity: 0; transform: translateY(8px) scale(0.99); } to { opacity: 1; transform: translateY(0) scale(1); } }
+
+/* ==========================================================================
+   Glance strip — a compact "state of the household this month" row that
+   sits above the tabs, visible regardless of which tab is active. Reuses
+   the glass/shadow tokens (same material as .panel) but each card gets a
+   thin top accent bar, echoing the printed report's summary cards, so
+   the on-screen dashboard and the printed report read as the same
+   design language rather than two unrelated styles.
+   ========================================================================== */
+
+.glance-strip {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(150px, 1fr));
+  gap: 12px;
+  margin-bottom: 22px;
+}
+.glance-card {
+  position: relative;
+  background: var(--glass-bg);
+  -webkit-backdrop-filter: blur(var(--glass-blur)) saturate(160%);
+  backdrop-filter: blur(var(--glass-blur)) saturate(160%);
+  border: 1px solid var(--glass-border);
+  border-radius: var(--radius);
+  padding: 14px 16px 13px;
+  box-shadow: var(--shadow-1);
+  display: flex; flex-direction: column; gap: 5px;
+  overflow: hidden;
+  transition: transform 0.25s var(--ease-spring), box-shadow 0.2s var(--ease), border-color 0.15s var(--ease);
+}
+.glance-card::before {
+  content: ""; position: absolute; top: 0; left: 0; right: 0; height: 2.5px;
+  background: linear-gradient(90deg, var(--ember), var(--ember-bright));
+  opacity: 0.85;
+}
+.glance-card.accent-ember::before { background: linear-gradient(90deg, var(--ember), var(--ember-bright)); }
+.glance-card.accent-rust::before { background: linear-gradient(90deg, var(--rust), var(--rust-bright)); }
+.glance-card:hover { transform: translateY(-2px); box-shadow: var(--shadow-2); border-color: var(--hairline-2); }
+.glance-label {
+  font-size: 10.5px; text-transform: uppercase; letter-spacing: 0.07em;
+  color: var(--ink-500); font-weight: 600;
+}
+.glance-value {
+  font-family: var(--font-mono); font-size: 19px; color: var(--ink);
+  line-height: 1.15; font-variant-numeric: tabular-nums;
+}
+.glance-card.accent-ember .glance-value { color: var(--ember-bright); }
+.glance-card.accent-rust .glance-value { color: var(--rust-bright); }
+
+@media (max-width: 560px) {
+  .glance-strip { grid-template-columns: repeat(2, 1fr); }
+  .glance-value { font-size: 17px; }
+}
 
 /* ==========================================================================
    Panels / forms
@@ -847,6 +952,169 @@ button { font-family: inherit; }
 }
 
 /* ==========================================================================
+   Notifications — bell + dropdown panel. Reuses the glass/shadow tokens so
+   it reads as part of the same material as .panel, not a bolted-on widget.
+   ========================================================================== */
+
+.notif-wrap { position: relative; }
+.notif-bell {
+  display: flex; align-items: center; justify-content: center;
+  width: 34px; height: 34px; border-radius: 50%;
+  border: 1px solid var(--hairline-2);
+  background: rgba(246,243,234,0.04);
+  color: var(--ink-700);
+  cursor: pointer; flex: none; position: relative;
+  transition: transform var(--dur) var(--ease-spring), border-color 0.15s var(--ease), color 0.15s var(--ease), background 0.15s var(--ease);
+}
+.notif-bell:hover { color: var(--ember); border-color: var(--ember); background: var(--ember-dim); }
+.notif-bell:active { transform: scale(0.88); }
+.notif-bell.has-alerts svg { animation: notif-ring 2.4s var(--ease) infinite; }
+@keyframes notif-ring {
+  0%, 82%, 100% { transform: rotate(0); }
+  85% { transform: rotate(-11deg); }
+  88% { transform: rotate(9deg); }
+  91% { transform: rotate(-6deg); }
+  94% { transform: rotate(3deg); }
+  97% { transform: rotate(0); }
+}
+.notif-badge {
+  position: absolute; top: -3px; right: -3px;
+  min-width: 16px; height: 16px; padding: 0 4px;
+  border-radius: var(--radius-pill);
+  background: var(--rust-bright); color: #fff;
+  font-family: var(--font-mono); font-size: 10px; font-weight: 700;
+  display: flex; align-items: center; justify-content: center;
+  border: 2px solid var(--obsidian);
+  transition: transform var(--dur) var(--ease-spring);
+}
+/* Bug fix: the browser's own `[hidden] { display: none }` UA rule and
+   this class's `display: flex` above have equal specificity (0,1,0
+   each), so source order decides — and this stylesheet loads after the
+   UA sheet, so `display: flex` was silently winning over `hidden`. The
+   badge showed a stray "0" on every load until JS explicitly toggled it,
+   instead of staying invisible the way the `hidden` attribute in the
+   markup intended. `!important` here isn't a hack to route around
+   another author rule; it's restoring the priority the native `hidden`
+   semantic is supposed to have. */
+.notif-badge[hidden] { display: none !important; }
+.notif-badge.pulse { animation: notif-pop var(--dur-slow) var(--ease-spring); }
+@keyframes notif-pop { 0% { transform: scale(0); } 60% { transform: scale(1.25); } 100% { transform: scale(1); } }
+
+.notif-panel {
+  position: absolute; top: calc(100% + 10px); right: 0;
+  width: 320px; max-width: calc(100vw - 32px);
+  max-height: 420px; overflow-y: auto;
+  background: var(--glass-bg-strong);
+  -webkit-backdrop-filter: blur(var(--glass-blur)) saturate(160%);
+  backdrop-filter: blur(var(--glass-blur)) saturate(160%);
+  border: 1px solid var(--glass-border);
+  border-radius: var(--radius);
+  box-shadow: var(--shadow-3);
+  z-index: 40;
+  transform-origin: top right;
+  animation: notif-panel-in var(--dur) var(--ease-spring);
+}
+@keyframes notif-panel-in {
+  0% { opacity: 0; transform: scale(0.92) translateY(-6px); }
+  100% { opacity: 1; transform: scale(1) translateY(0); }
+}
+.notif-panel-head {
+  padding: 14px 16px 10px; font-weight: 600; font-size: 13px;
+  border-bottom: 1px solid var(--hairline);
+}
+.notif-list { padding: 6px; display: flex; flex-direction: column; gap: 4px; }
+.notif-item {
+  display: flex; gap: 10px; padding: 10px 10px; border-radius: var(--radius-sm);
+  transition: background 0.15s var(--ease);
+}
+.notif-item:hover { background: var(--hairline); }
+.notif-dot { width: 8px; height: 8px; border-radius: 50%; margin-top: 5px; flex: none; }
+.notif-item.critical .notif-dot { background: var(--fail); box-shadow: 0 0 0 3px var(--fail-dim); }
+.notif-item.warning .notif-dot { background: var(--warn); box-shadow: 0 0 0 3px var(--warn-dim); }
+.notif-item.info .notif-dot { background: var(--ok); box-shadow: 0 0 0 3px var(--ok-dim); }
+.notif-item-text { font-size: 12.5px; line-height: 1.5; color: var(--ink); }
+
+/* ==========================================================================
+   Search & filter bar — sits above the ledger tables on Meals/Expenses.
+   ========================================================================== */
+
+.filter-bar {
+  display: flex; flex-wrap: wrap; align-items: center; gap: 10px;
+  margin-bottom: 14px;
+}
+.filter-search {
+  display: flex; align-items: center; gap: 8px;
+  flex: 1 1 200px; min-width: 160px;
+  padding: 0 12px; height: 38px;
+  border-radius: var(--radius-pill);
+  border: 1px solid var(--hairline-2);
+  background: rgba(246,243,234,0.03);
+  color: var(--ink-500);
+  transition: border-color 0.15s var(--ease), background 0.15s var(--ease);
+}
+.filter-search:focus-within { border-color: var(--ember); background: var(--ember-dim); color: var(--ink); }
+.filter-search svg { flex: none; }
+.filter-search input {
+  flex: 1; border: none; background: none; outline: none;
+  color: var(--ink); font-family: var(--font-sans); font-size: 13.5px;
+}
+.filter-search input::placeholder { color: var(--ink-500); }
+.filter-date {
+  height: 38px; padding: 0 10px;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--hairline-2);
+  background: rgba(246,243,234,0.03);
+  color: var(--ink-700);
+  font-family: var(--font-mono); font-size: 12.5px;
+  transition: border-color 0.15s var(--ease);
+}
+.filter-date:focus { border-color: var(--ember); outline: none; }
+.filter-clear { height: 38px; padding: 0 14px; }
+
+/* ==========================================================================
+   Budgets panel — lives at the top of the Reports view.
+   ========================================================================== */
+
+.budgets-panel {
+  border: 1px solid var(--hairline);
+  border-radius: var(--radius);
+  padding: 16px 18px;
+  margin-bottom: 20px;
+  background: rgba(246,243,234,0.02);
+}
+.budgets-head {
+  display: flex; align-items: center; justify-content: space-between;
+  gap: 12px; flex-wrap: wrap; margin-bottom: 12px;
+}
+.budgets-head .panel-title { margin: 0; }
+.budgets-list { display: flex; flex-direction: column; gap: 12px; }
+.budget-row { display: flex; flex-direction: column; gap: 6px; }
+.budget-row-head {
+  display: flex; align-items: baseline; justify-content: space-between; gap: 10px;
+}
+.budget-row-name { font-weight: 600; font-size: 13.5px; }
+.budget-row-figures {
+  font-family: var(--font-mono); font-size: 12px; color: var(--ink-700);
+  display: flex; align-items: center; gap: 8px;
+}
+.budget-row-remove {
+  background: none; border: none; color: var(--ink-500); cursor: pointer;
+  padding: 2px 4px; border-radius: 6px; transition: color 0.15s var(--ease), background 0.15s var(--ease);
+}
+.budget-row-remove:hover { color: var(--fail); background: var(--fail-dim); }
+.budget-track {
+  height: 8px; border-radius: var(--radius-pill);
+  background: var(--hairline); overflow: hidden;
+}
+.budget-fill {
+  height: 100%; border-radius: var(--radius-pill);
+  background: var(--ok-bright);
+  transition: width var(--dur-slow) var(--ease), background 0.2s var(--ease);
+}
+.budget-fill.warn { background: var(--warn); }
+.budget-fill.over { background: var(--fail); }
+
+/* ==========================================================================
    Print — used by the Reports "Print" button. Only the active .view is
    ever visible at a time (app.js toggles .active), so this just needs to
    strip chrome (topbar, tabs, toolbar buttons) and switch to a
@@ -872,4 +1140,5 @@ button { font-family: inherit; }
   .ledger-table td { border-color: #eee !important; color: #111 !important; }
   .points-badge { background: #eee !important; color: #111 !important; }
   .report-table-head { color: #555 !important; }
+  .filter-bar, .notif-panel { display: none !important; }
 }
