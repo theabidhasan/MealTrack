@@ -30,10 +30,24 @@
     pendingAction: null, // function to run after step-up succeeds
     meals: [],
     expenses: [],
+    budgets: [],
+    notifications: [],
+    mealFilter: { q: '', from: '', to: '' },
+    expenseFilter: { q: '', from: '', to: '' },
   };
 
   const $ = (sel) => document.querySelector(sel);
   const $$ = (sel) => Array.from(document.querySelectorAll(sel));
+
+  // Small debounce so search inputs don't fire an API request per
+  // keystroke — waits for a pause in typing before actually filtering.
+  function debounce(fn, wait) {
+    let t = null;
+    return (...args) => {
+      clearTimeout(t);
+      t = setTimeout(() => fn(...args), wait);
+    };
+  }
 
   // Thin wrapper so a missing theme.js (or a browser with no Vibration
   // API) never breaks a call site — every haptic() call is a safe no-op.
@@ -314,6 +328,14 @@
     startSessionTimer();
     loadMeals();
     loadExpenses();
+    // loadBudgets() fetches its own budget list first, then either reuses
+    // an already-in-flight/completed monthly snapshot or fetches its own —
+    // so calling it before loadMonthlySnapshot() (rather than after) still
+    // avoids a duplicate /api/reports call in the common case: by the time
+    // loadBudgets()'s own /api/budgets round-trip resolves, the snapshot
+    // fetch started just below has normally already landed.
+    loadBudgets();
+    loadMonthlySnapshot();
   }
 
   function returnToGate(message) {
@@ -323,6 +345,18 @@
     sessionStorage.removeItem('mt_token');
     sessionStorage.removeItem('mt_expires_at');
     if (message) gateError.textContent = message;
+    // Bug fix: if a session expired (or Lock was pressed) while the
+    // notification panel or a modal was open, neither ever closed itself
+    // — the notif panel would float over the gate (it's positioned
+    // relative to the header, which is now hidden) and a modal-backdrop
+    // (position: fixed, covers the viewport) would block the gate
+    // entirely, making the app look locked up rather than logged out.
+    $$('.modal-backdrop.active').forEach((m) => m.classList.remove('active'));
+    const notifPanelEl = $('#notifPanel');
+    if (notifPanelEl && !notifPanelEl.hidden) {
+      notifPanelEl.hidden = true;
+      $('#notifBell').setAttribute('aria-expanded', 'false');
+    }
     // Best-effort: re-summon the mobile numeric keyboard now that the
     // gate is visible again. Some browsers ignore focus() outside a
     // direct user gesture and simply no-op — harmless either way, and
@@ -458,13 +492,59 @@
     });
   });
 
+  function buildFilterQuery(filter) {
+    const params = new URLSearchParams();
+    if (filter.q) params.set('q', filter.q);
+    if (filter.from) params.set('start_date', filter.from);
+    if (filter.to) params.set('end_date', filter.to);
+    const qs = params.toString();
+    return qs ? `?${qs}` : '';
+  }
+
   async function loadMeals() {
     try {
-      const data = await apiFetch('/api/meals');
+      const data = await apiFetch('/api/meals' + buildFilterQuery(state.mealFilter));
       if (!data.ok) return;
       state.meals = data.meals;
       renderMeals();
     } catch (e) { /* handled by apiFetch */ }
+  }
+
+  const mealSearchInput = $('#mealSearch');
+  const mealFilterFrom = $('#mealFilterFrom');
+  const mealFilterTo = $('#mealFilterTo');
+  const mealFilterClear = $('#mealFilterClear');
+
+  function updateMealFilterClearVisibility() {
+    const active = !!(state.mealFilter.q || state.mealFilter.from || state.mealFilter.to);
+    mealFilterClear.hidden = !active;
+  }
+
+  if (mealSearchInput) {
+    mealSearchInput.addEventListener('input', debounce(() => {
+      state.mealFilter.q = mealSearchInput.value.trim();
+      updateMealFilterClearVisibility();
+      loadMeals();
+    }, 300));
+    mealFilterFrom.addEventListener('change', () => {
+      state.mealFilter.from = mealFilterFrom.value;
+      updateMealFilterClearVisibility();
+      loadMeals();
+    });
+    mealFilterTo.addEventListener('change', () => {
+      state.mealFilter.to = mealFilterTo.value;
+      updateMealFilterClearVisibility();
+      loadMeals();
+    });
+    mealFilterClear.addEventListener('click', () => {
+      haptic(10);
+      state.mealFilter = { q: '', from: '', to: '' };
+      mealSearchInput.value = '';
+      mealFilterFrom.value = '';
+      mealFilterTo.value = '';
+      updateMealFilterClearVisibility();
+      loadMeals();
+    });
   }
 
   const ICON_EDIT = '<svg viewBox="0 0 20 20" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.6"><path d="M13.7 3.3a1.6 1.6 0 0 1 2.3 2.3L6.8 14.8l-3 .7.7-3 9.2-9.2Z" stroke-linecap="round" stroke-linejoin="round"/></svg>';
@@ -592,11 +672,53 @@
 
   async function loadExpenses() {
     try {
-      const data = await apiFetch('/api/expenses');
+      const data = await apiFetch('/api/expenses' + buildFilterQuery(state.expenseFilter));
       if (!data.ok) return;
       state.expenses = data.expenses;
       renderExpenses();
+      // Budgets track their own unfiltered current-month spend (see
+      // refreshBudgetSpend) — refresh it too whenever an expense
+      // changes, since a new/edited/deleted expense can move a budget's
+      // progress bar.
+      if (state.budgets.length) refreshBudgetSpend();
     } catch (e) { /* handled */ }
+  }
+
+  const expenseSearchInput = $('#expenseSearch');
+  const expenseFilterFrom = $('#expenseFilterFrom');
+  const expenseFilterTo = $('#expenseFilterTo');
+  const expenseFilterClear = $('#expenseFilterClear');
+
+  function updateExpenseFilterClearVisibility() {
+    const active = !!(state.expenseFilter.q || state.expenseFilter.from || state.expenseFilter.to);
+    expenseFilterClear.hidden = !active;
+  }
+
+  if (expenseSearchInput) {
+    expenseSearchInput.addEventListener('input', debounce(() => {
+      state.expenseFilter.q = expenseSearchInput.value.trim();
+      updateExpenseFilterClearVisibility();
+      loadExpenses();
+    }, 300));
+    expenseFilterFrom.addEventListener('change', () => {
+      state.expenseFilter.from = expenseFilterFrom.value;
+      updateExpenseFilterClearVisibility();
+      loadExpenses();
+    });
+    expenseFilterTo.addEventListener('change', () => {
+      state.expenseFilter.to = expenseFilterTo.value;
+      updateExpenseFilterClearVisibility();
+      loadExpenses();
+    });
+    expenseFilterClear.addEventListener('click', () => {
+      haptic(10);
+      state.expenseFilter = { q: '', from: '', to: '' };
+      expenseSearchInput.value = '';
+      expenseFilterFrom.value = '';
+      expenseFilterTo.value = '';
+      updateExpenseFilterClearVisibility();
+      loadExpenses();
+    });
   }
 
   function renderExpenses() {
@@ -842,8 +964,212 @@
       }
       lastReportData = data;
       renderReport(data);
+      if (data.notifications) { state.notifications = data.notifications; renderNotifications(); }
     } catch (e) { /* handled by apiFetch */ }
   }
+
+  // ---------------- Monthly snapshot (shared by notifications, budgets,
+  // and the glance strip — one /api/reports call feeds all three instead
+  // of each fetching it separately) ----------------
+
+  let monthlySnapshot = null;
+  let monthlySnapshotInFlight = null;
+
+  // Bug-proofing: loadBudgets() and loadMonthlySnapshot() both get called
+  // during enterApp() in the same tick, and at that point monthlySnapshot
+  // is still null for both — a naive "if already loaded, skip" check
+  // doesn't prevent two concurrent callers from each starting their own
+  // fetch of the exact same URL. Caching the in-flight PROMISE (not just
+  // the eventual result) means a second caller that arrives before the
+  // first fetch resolves awaits the same request instead of starting a
+  // new one.
+  async function loadMonthlySnapshot(silent) {
+    if (monthlySnapshotInFlight) return monthlySnapshotInFlight;
+    monthlySnapshotInFlight = (async () => {
+      try {
+        const today = new Date().toISOString().slice(0, 10);
+        const data = await apiFetch(`/api/reports?period=monthly&date=${today}`);
+        if (!data.ok) return null;
+        monthlySnapshot = data;
+        state.notifications = data.notifications || [];
+        renderNotifications(!silent);
+        renderGlanceStrip(data);
+        if (state.budgets.length) applyBudgetSpend(data);
+        return data;
+      } catch (e) {
+        return null; /* handled by apiFetch */
+      } finally {
+        monthlySnapshotInFlight = null;
+      }
+    })();
+    return monthlySnapshotInFlight;
+  }
+
+  function renderGlanceStrip(data) {
+    const monthLabelEl = $('#glanceMonthLabel');
+    const pointsEl = $('#glancePoints');
+    const spentEl = $('#glanceSpent');
+    const rateEl = $('#glanceRate');
+    if (!monthLabelEl) return;
+    monthLabelEl.textContent = data.label || '—';
+    pointsEl.textContent = data.total_points;
+    spentEl.textContent = '৳' + data.total_amount.toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 });
+    rateEl.textContent = '৳' + data.rate_per_point.toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 });
+  }
+
+  // ---------------- Notifications ----------------
+
+  async function loadNotifications(silent) {
+    // Kept as a thin alias so existing call sites (the bell click handler)
+    // don't need to change — the actual fetch is now shared, see above.
+    await loadMonthlySnapshot(silent);
+  }
+
+  function renderNotifications(animateBadge) {
+    const bell = $('#notifBell');
+    const badge = $('#notifBadge');
+    const list = $('#notifList');
+    const count = state.notifications.length;
+    const hasCritical = state.notifications.some((n) => n.severity === 'critical');
+
+    bell.classList.toggle('has-alerts', hasCritical);
+    if (count > 0) {
+      badge.hidden = false;
+      badge.textContent = count > 9 ? '9+' : String(count);
+      if (animateBadge) { badge.classList.remove('pulse'); void badge.offsetWidth; badge.classList.add('pulse'); }
+    } else {
+      badge.hidden = true;
+    }
+
+    if (count === 0) {
+      list.innerHTML = '<p class="empty-state">No notifications.</p>';
+      return;
+    }
+    list.innerHTML = state.notifications.map((n) => `
+      <div class="notif-item ${n.severity}">
+        <span class="notif-dot"></span>
+        <span class="notif-item-text">${escapeHtml(n.message)}</span>
+      </div>
+    `).join('');
+  }
+
+  const notifBell = $('#notifBell');
+  const notifPanel = $('#notifPanel');
+  if (notifBell) {
+    notifBell.addEventListener('click', (e) => {
+      e.stopPropagation();
+      haptic(10);
+      const willOpen = notifPanel.hidden;
+      notifPanel.hidden = !willOpen;
+      notifBell.setAttribute('aria-expanded', String(willOpen));
+      if (willOpen) loadNotifications(true);
+    });
+    document.addEventListener('click', (e) => {
+      if (!notifPanel.hidden && !notifPanel.contains(e.target) && e.target !== notifBell) {
+        notifPanel.hidden = true;
+        notifBell.setAttribute('aria-expanded', 'false');
+      }
+    });
+  }
+
+  // ---------------- Budgets ----------------
+
+  async function loadBudgets() {
+    try {
+      const data = await apiFetch('/api/budgets');
+      if (!data.ok) return;
+      state.budgets = data.budgets;
+      // Reuse the already-fetched monthly snapshot if we have one (the
+      // common case: loadMonthlySnapshot runs concurrently at app entry)
+      // instead of firing a second identical /api/reports call.
+      if (monthlySnapshot) applyBudgetSpend(monthlySnapshot);
+      else await loadMonthlySnapshot(true);
+    } catch (e) { /* handled */ }
+  }
+
+  let budgetMonthSpend = {};
+
+  function applyBudgetSpend(data) {
+    const spend = {};
+    (data.expenses || []).forEach((x) => {
+      spend[x.buyer_name] = (spend[x.buyer_name] || 0) + x.amount;
+    });
+    budgetMonthSpend = spend;
+    renderBudgets();
+  }
+
+  // Called after an expense add/edit/delete so budget bars reflect the
+  // change immediately, without waiting for the next full page load.
+  async function refreshBudgetSpend() {
+    await loadMonthlySnapshot(true);
+  }
+
+  function renderBudgets() {
+    const list = $('#budgetsList');
+    if (state.budgets.length === 0) {
+      list.innerHTML = '<p class="empty-state">No budgets set. Set one to get warnings before someone overspends.</p>';
+      return;
+    }
+    list.innerHTML = state.budgets.map((b) => {
+      const spent = budgetMonthSpend[b.person_name] || 0;
+      const ratio = b.monthly_cap > 0 ? spent / b.monthly_cap : 0;
+      const pct = Math.min(ratio, 1) * 100;
+      const fillClass = ratio >= 1 ? 'over' : ratio >= 0.8 ? 'warn' : '';
+      return `
+        <div class="budget-row">
+          <div class="budget-row-head">
+            <span class="budget-row-name">${escapeHtml(b.person_name)}</span>
+            <span class="budget-row-figures">
+              ${spent.toFixed(2)} / ${b.monthly_cap.toFixed(2)}
+              <button type="button" class="budget-row-remove" data-action="remove-budget" data-person="${escapeHtml(b.person_name)}" title="Remove budget">✕</button>
+            </span>
+          </div>
+          <div class="budget-track"><div class="budget-fill ${fillClass}" style="width:${pct}%"></div></div>
+        </div>`;
+    }).join('');
+  }
+
+  $('#budgetsList').addEventListener('click', (e) => {
+    const btn = e.target.closest('button[data-action="remove-budget"]');
+    if (!btn) return;
+    const person = btn.dataset.person;
+    requireStepUp(async () => {
+      const data = await apiFetch(`/api/budgets/${encodeURIComponent(person)}`, { method: 'DELETE' });
+      if (data.ok) { showToast('Budget removed'); loadBudgets(); }
+      else showToast(data.error || 'Failed to remove budget', true);
+    });
+  });
+
+  $('#budgetAddBtn').addEventListener('click', () => {
+    haptic(10);
+    $('#budgetPerson').value = '';
+    $('#budgetCap').value = '';
+    $('#budgetModalError').textContent = '';
+    $('#budgetModal').classList.add('active');
+  });
+  $('#budgetCancel').addEventListener('click', () => $('#budgetModal').classList.remove('active'));
+  $('#budgetSave').addEventListener('click', () => {
+    const person = $('#budgetPerson').value.trim();
+    const cap = Number($('#budgetCap').value);
+    const errEl = $('#budgetModalError');
+    if (!person) { errEl.textContent = 'Enter a person name.'; return; }
+    if (!Number.isFinite(cap) || cap < 0) { errEl.textContent = 'Enter a valid amount.'; return; }
+    errEl.textContent = '';
+    requireStepUp(async () => {
+      const data = await apiFetch(`/api/budgets/${encodeURIComponent(person)}`, {
+        method: 'PUT',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ monthly_cap: cap }),
+      });
+      if (data.ok) {
+        showToast('Budget saved');
+        $('#budgetModal').classList.remove('active');
+        loadBudgets();
+      } else {
+        errEl.textContent = data.error || 'Failed to save budget.';
+      }
+    });
+  });
 
   function renderReport(data) {
     $('#reportLabel').textContent = data.label;
