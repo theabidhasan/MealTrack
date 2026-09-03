@@ -403,6 +403,7 @@ def status():
 MAX_NAME_LEN = 80
 MAX_ITEM_LEN = 120
 MAX_AMOUNT = 10_000_000  # sanity ceiling — blocks fat-finger/overflow entries, not a real spending cap
+VALID_POINTS = (0, 0.5, 1, 2, 3, 4)  # allowed meal-point values (skip/half-meal + whole meals)
 
 
 def valid_date_str(s):
@@ -440,11 +441,13 @@ def add_meal():
     if not name:
         return jsonify({"ok": False, "error": "person_name required"}), 400
     try:
-        points = int(points)
+        points = float(points)
     except (TypeError, ValueError):
-        return jsonify({"ok": False, "error": "points must be an integer"}), 400
-    if points not in (1, 2, 3, 4):
-        return jsonify({"ok": False, "error": "points must be 1, 2, 3, or 4"}), 400
+        return jsonify({"ok": False, "error": "points must be a number"}), 400
+    if points not in VALID_POINTS:
+        return jsonify({"ok": False, "error": "points must be 0, 0.5, 1, 2, 3, or 4"}), 400
+    if points == int(points):
+        points = int(points)  # store whole numbers as int, not 1.0/2.0 etc.
 
     entry_date = data.get("entry_date") or datetime.now(timezone.utc).strftime("%Y-%m-%d")
     if not valid_date_str(entry_date):
@@ -473,11 +476,13 @@ def edit_meal(meal_id):
         return jsonify({"ok": False, "error": "person_name required"}), 400
     points = data.get("points", row["points"])
     try:
-        points = int(points)
+        points = float(points)
     except (TypeError, ValueError):
-        return jsonify({"ok": False, "error": "points must be an integer"}), 400
-    if points not in (1, 2, 3, 4):
-        return jsonify({"ok": False, "error": "points must be 1, 2, 3, or 4"}), 400
+        return jsonify({"ok": False, "error": "points must be a number"}), 400
+    if points not in VALID_POINTS:
+        return jsonify({"ok": False, "error": "points must be 0, 0.5, 1, 2, 3, or 4"}), 400
+    if points == int(points):
+        points = int(points)  # store whole numbers as int, not 1.0/2.0 etc.
     entry_date = data.get("entry_date") or row["entry_date"]
     if not valid_date_str(entry_date):
         return jsonify({"ok": False, "error": "entry_date must be YYYY-MM-DD"}), 400
