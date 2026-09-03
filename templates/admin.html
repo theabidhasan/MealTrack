@@ -7,7 +7,7 @@
 <script>
   try {
     var t = localStorage.getItem('mt-theme');
-    if (t === 'light' || t === 'dark') document.documentElement.setAttribute('data-theme', t);
+    if (t === 'light' || t === 'dark' || t === 'midnight') document.documentElement.setAttribute('data-theme', t);
   } catch (e) {}
 </script>
 <title>MealTrack Admin — Security &amp; Analytics</title>
@@ -64,9 +64,20 @@
     </div>
     <div class="session-chip">
       <span class="session-timer" id="sessionTimer">20:00</span>
-      <button class="theme-toggle" id="themeToggle" type="button" aria-label="Toggle light/dark appearance">
+      <div class="notif-wrap">
+        <button class="notif-bell" id="notifBell" type="button" aria-label="Notifications" aria-expanded="false">
+          <svg viewBox="0 0 24 24" width="17" height="17" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M6 10a6 6 0 1 1 12 0c0 4 1.4 5.6 1.9 6.2a.6.6 0 0 1-.5 1H4.6a.6.6 0 0 1-.5-1C4.6 15.6 6 14 6 10Z"/><path d="M10 20a2.2 2.2 0 0 0 4 0"/></svg>
+          <span class="notif-badge" id="notifBadge" hidden>0</span>
+        </button>
+        <div class="notif-panel" id="notifPanel" hidden>
+          <div class="notif-panel-head">Notifications</div>
+          <div class="notif-list" id="notifList"><p class="empty-state">No notifications.</p></div>
+        </div>
+      </div>
+      <button class="theme-toggle" id="themeToggle" type="button" aria-label="Cycle appearance: light, dark, midnight">
         <svg class="icon-sun" viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"><circle cx="12" cy="12" r="4.2"/><path d="M12 2.5v2.4M12 19.1v2.4M4.6 4.6l1.7 1.7M17.7 17.7l1.7 1.7M2.5 12h2.4M19.1 12h2.4M4.6 19.4l1.7-1.7M17.7 6.3l1.7-1.7"/></svg>
         <svg class="icon-moon" viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M20 14.5A8.5 8.5 0 1 1 9.5 4a6.8 6.8 0 0 0 10.5 10.5Z"/></svg>
+        <svg class="icon-midnight" viewBox="0 0 24 24" width="16" height="16" fill="currentColor" stroke="none"><path d="M20 14.5A8.5 8.5 0 1 1 9.5 4a6.8 6.8 0 0 0 10.5 10.5Z"/><path d="M18.5 2.5l0.7 1.6 1.6 0.7-1.6 0.7-0.7 1.6-0.7-1.6-1.6-0.7 1.6-0.7z"/></svg>
       </button>
       <button class="btn-ghost" id="logoutBtn">Lock</button>
     </div>
@@ -86,6 +97,14 @@
     <div class="zt-banner">
       <span class="status-dot"></span>
       Zero-trust: every request below was re-verified server-side against a live, device-bound, admin-scoped session — not inferred from a cookie.
+    </div>
+
+    <div class="budgets-panel" id="budgetsPanel">
+      <div class="budgets-head">
+        <h3 class="panel-title">Monthly budgets</h3>
+        <button type="button" class="btn-secondary" id="budgetAddBtn">Set a budget</button>
+      </div>
+      <div class="budgets-list" id="budgetsList"><p class="empty-state">No budgets set.</p></div>
     </div>
 
     <div class="admin-grid" id="statGrid"></div>
@@ -214,6 +233,27 @@
     </div>
   </div>
 
+</div>
+
+<!-- Budget modal -->
+<div class="modal-backdrop" id="budgetModal">
+  <div class="modal">
+    <h3 class="modal-title">Set a monthly budget</h3>
+    <p class="modal-sub">Get a warning at 80% and an alert once someone goes over.</p>
+    <div class="field" style="margin-bottom:14px;">
+      <label for="budgetPerson">Person</label>
+      <input type="text" id="budgetPerson" placeholder="e.g. Rafi" autocomplete="off">
+    </div>
+    <div class="field" style="margin-bottom:4px;">
+      <label for="budgetCap">Monthly cap (৳)</label>
+      <input type="number" id="budgetCap" step="0.01" min="0" placeholder="e.g. 5000">
+    </div>
+    <p class="gate-error" id="budgetModalError"></p>
+    <div class="modal-actions">
+      <button class="btn-secondary" id="budgetCancel">Cancel</button>
+      <button class="btn-primary" id="budgetSave">Save budget</button>
+    </div>
+  </div>
 </div>
 
 <div class="toast" id="toast"></div>
