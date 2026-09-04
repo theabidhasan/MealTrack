@@ -10,7 +10,7 @@
 
 (() => {
   const state = {
-    token: sessionStorage.getaItem('mt_guest_token') || null,
+    token: sessionStorage.getItem('mt_guest_token') || null,
     expiresAt: Number(sessionStorage.getItem('mt_guest_expires_at') || 0),
     notifications: [],
   };
