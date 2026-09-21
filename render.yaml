@@ -13,7 +13,7 @@
 #   3. In the Render dashboard: New -> Blueprint -> connect the repo.
 #      Render reads this file automatically.
 #   4. Render will prompt you for the env vars marked `sync: false` below
-#      (the three PINs, plus MONGODB_URI) — set non-obvious PIN values,
+#      (the three PINs, MONGODB_URI, and optionally OPENROUTER_API_KEY / GROQ_API_KEY) — set non-obvious PIN values,
 #      all different lengths/digits from each other. Never accept the
 #      .env.example defaults for a public deployment.
 #   5. Deploy. Your app will be live at https://<service-name>.onrender.com.
@@ -35,7 +35,11 @@ services:
     region: singapore          # closest Render region to Bangladesh; change if you prefer
     branch: main
     buildCommand: pip install -r requirements.txt
-    startCommand: gunicorn -w 2 -b 0.0.0.0:$PORT wsgi:app
+    # --threads 4 (gthread workers) + --timeout 120: an AI answer from a reasoning
+    # model can take 10-60s. With the old sync workers and gunicorn's default 30s
+    # timeout, a slow answer killed the worker, and while it waited it blocked every
+    # other request on that worker. ai_chat.py's own request budget is 85s.
+    startCommand: gunicorn -w 2 --threads 4 --timeout 120 -b 0.0.0.0:$PORT wsgi:app
     healthCheckPath: /
     autoDeploy: true
     envVars:
@@ -57,6 +61,19 @@ services:
         value: "8"
       - key: MEALTRACK_RATE_LIMIT_WINDOW_MINUTES
         value: "10"
+      # ---- AI assistant (optional: without the key the Assistant tab just says it's off) ----
+      - key: OPENROUTER_API_KEY
+        sync: false            # create at openrouter.ai/keys, paste in the Render dashboard
+      - key: OPENROUTER_MODEL
+        value: "moonshotai/kimi-k3"          # paid on OpenRouter; there is no :free K3
+      - key: OPENROUTER_FALLBACK_MODELS
+        value: "openrouter/free"   # OpenRouter's router over currently-free models; tried if the primary fails
+      - key: GROQ_API_KEY
+        sync: false            # console.groq.com/keys (starts with gsk_). Set it and/or the OpenRouter key.
+      - key: GROQ_MODEL
+        value: "openai/gpt-oss-120b"
+      - key: AI_PROVIDER
+        value: "openrouter"    # which provider answers by default when both keys are set
       - key: FLASK_DEBUG
         value: "0"
       - key: PYTHON_VERSION
