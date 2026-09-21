@@ -336,6 +336,11 @@
     // fetch started just below has normally already landed.
     loadBudgets();
     loadMonthlySnapshot();
+    // The active tab survives a lock/unlock (the tab handler ignores clicks
+    // on an already-active tab), so if the person locked while on Assistant
+    // they land straight back on it — re-initialise it here or they'd see a
+    // blank, un-configured chat.
+    if (window.mtChat && $('#view-assistant').classList.contains('active')) window.mtChat.onShow();
   }
 
   function returnToGate(message) {
@@ -352,6 +357,10 @@
     // (position: fixed, covers the viewport) would block the gate
     // entirely, making the app look locked up rather than logged out.
     $$('.modal-backdrop.active').forEach((m) => m.classList.remove('active'));
+    // The assistant conversation contains ledger figures — wipe it (DOM,
+    // history, in-flight request) so the next person to unlock this
+    // device doesn't inherit it.
+    if (window.mtChat) window.mtChat.reset();
     const notifPanelEl = $('#notifPanel');
     if (notifPanelEl && !notifPanelEl.hidden) {
       notifPanelEl.hidden = true;
@@ -476,7 +485,11 @@
       $$('.view').forEach((v) => v.classList.remove('active'));
       tab.classList.add('active');
       $(`#view-${tab.dataset.view}`).classList.add('active');
+      // Lets CSS adapt per view (the assistant hides the glance strip to
+      // give the conversation the vertical space).
+      app.dataset.view = tab.dataset.view;
       if (tab.dataset.view === 'reports') loadReport();
+      if (tab.dataset.view === 'assistant' && window.mtChat) window.mtChat.onShow();
     });
   });
 
@@ -1545,6 +1558,13 @@
     win.document.write(html);
     win.document.close();
   }
+
+  // ---------------- Bridge for chat.js ----------------
+  // chat.js is a separate file (CSP forbids inline script) that needs the
+  // same authenticated fetch wrapper the rest of the app uses — it gets
+  // step-up handling, the 401 -> gate bounce, and JSON parsing for free.
+  // Only these four helpers are exposed; the token itself is not.
+  window.mtBridge = { apiFetch, showToast, haptic, escapeHtml };
 
   // ---------------- Boot ----------------
 
