@@ -1,15 +1,25 @@
-# Secrets — never commit
+# Secrets — never commit a real .env. Only .env.example (placeholders only)
+# should ever be tracked. If `git status` ever shows a plain `.env` as
+# untracked-but-about-to-be-added, stop and double-check before `git add`.
 .env
-
-# Local database
-data/*.db
-data/*.sqlite3
+.env.*
+!.env.example
 
 # Python
 __pycache__/
 *.pyc
+*.pyo
 .venv/
 venv/
+env/
+*.egg-info/
 
-# OS
+# OS / editor
 .DS_Store
+Thumbs.db
+.vscode/
+.idea/
+*.swp
+
+# Local scratch (not part of the app; safe to ignore if it ever appears here)
+*.log
