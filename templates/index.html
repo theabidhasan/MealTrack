@@ -4,14 +4,7 @@
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
 <meta name="color-scheme" content="dark light">
-<script>
-  /* Applied before any CSS loads, so a saved theme never flashes the
-     wrong palette on first paint. */
-  try {
-    var t = localStorage.getItem('mt-theme');
-    if (t === 'light' || t === 'dark' || t === 'midnight') document.documentElement.setAttribute('data-theme', t);
-  } catch (e) {}
-</script>
+<script>{{ theme_script }}</script>
 <title>MealTrack — Household Ledger</title>
 <link rel="stylesheet" href="{{ url_for('static', filename='css/style.css') }}">
 <link rel="stylesheet" href="{{ url_for('static', filename='css/dashboard.css') }}">
@@ -88,6 +81,7 @@
     <div class="tab active" data-view="meals">Meal Points</div>
     <div class="tab" data-view="expenses">Expenses</div>
     <div class="tab" data-view="reports">Reports</div>
+    <div class="tab" data-view="assistant">Assistant</div>
   </div>
 
   <div class="glance-strip" id="glanceStrip">
@@ -250,6 +244,35 @@
       <div id="reportContent"><p class="empty-state">Loading…</p></div>
     </div>
   </div>
+
+  <!-- ASSISTANT VIEW (read-only AI Q&A over the ledger; see ai_chat.py) -->
+  <div class="view" id="view-assistant">
+    <div class="panel chat-panel">
+      <div class="panel-head">
+        <h2 class="panel-title">Ledger assistant</h2>
+        <div class="chat-head-actions">
+          <span class="panel-note" id="chatModelNote">Read-only</span>
+          <select class="chat-provider" id="chatProvider" aria-label="AI provider" hidden></select>
+          <button type="button" class="btn-ghost" id="chatNew" hidden>New chat</button>
+        </div>
+      </div>
+
+      <div class="chat-setup" id="chatSetup" hidden>
+        <p class="chat-setup-title">The assistant isn't switched on yet</p>
+        <p class="chat-setup-text">Add an <code>OPENROUTER_API_KEY</code> (openrouter.ai/keys) and/or a <code>GROQ_API_KEY</code> (console.groq.com/keys) environment variable, then redeploy. If you add both, you can choose between them here. Everything else in MealTrack works without it.</p>
+      </div>
+
+      <div class="chat-log" id="chatLog" role="log" aria-live="polite" aria-label="Conversation with the ledger assistant"></div>
+
+      <form class="chat-form" id="chatForm" autocomplete="off">
+        <textarea id="chatInput" rows="1" maxlength="600" placeholder="Ask about your ledger…" aria-label="Your question"></textarea>
+        <button type="submit" class="btn-primary chat-send" id="chatSend" aria-label="Send question">
+          <svg viewBox="0 0 20 20" width="17" height="17" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3.5 10 16.5 3.5 12 16.5l-2.2-5.3L3.5 10Z"/><path d="m9.8 11.2 3-3"/></svg>
+        </button>
+      </form>
+      <p class="chat-foot">Answers are drawn from your ledger and can still be wrong. Your question and the ledger rows it needs are sent to <span id="chatProviderName">the AI provider</span>. Chats aren't saved and clear when you lock.</p>
+    </div>
+  </div>
 </div>
 
 <!-- Confirm-name modal (required before any edit/delete) -->
@@ -330,5 +353,6 @@
 
 <script src="{{ url_for('static', filename='js/theme.js') }}"></script>
 <script src="{{ url_for('static', filename='js/app.js') }}"></script>
+<script src="{{ url_for('static', filename='js/chat.js') }}"></script>
 </body>
 </html>
