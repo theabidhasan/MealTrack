@@ -151,6 +151,12 @@ def init_db():
     # this replaces the old manual "DELETE ... WHERE ts < cutoff"
     # pruning query that ran on every failed attempt.
     d.rate_limit_events.create_index("created_at", expireAfterSeconds=6 * 60 * 60)
+    # AI token-usage ledger (admin-only visibility — see app.py's
+    # /api/admin/token-usage* routes). Queried both as a raw log (sorted by
+    # _id, like access_logs/audit_logs) and grouped by device_hash for the
+    # per-device summary, so both access patterns get an index.
+    d.token_usage.create_index([("device_hash", ASCENDING), ("ts", DESCENDING)])
+    d.token_usage.create_index("ts")
 
 
 def _next_id(counter_name):
@@ -410,6 +416,103 @@ def get_audit_logs(limit=200):
     d = _d()
     cur = d.audit_logs.find().sort("_id", DESCENDING).limit(limit)
     return [_clean(r) for r in cur]
+
+
+# ---------------------------------------------------------------------------
+# AI token usage (append-only, admin-only)
+#
+# One row per successful /api/chat answer. Never stores the question or
+# answer text (see ai_chat.py's privacy note), and never stores the session
+# token itself (hashed or otherwise) — only which DEVICE asked (the same
+# device_hash fingerprint used throughout access_logs/audit_logs), which
+# provider/model answered, and how many tokens that answer cost. This is
+# what powers the admin-only "AI Usage" tab: a per-device summary (so the
+# household can see which device/person is using the most quota) plus a raw
+# log for drill-down. Guests can never reach /api/chat at all (see
+# auth.validate_session), so no guest rows are ever written here.
+# ---------------------------------------------------------------------------
+
+def log_token_usage(device_hash, ip_address, provider, model,
+                     prompt_tokens, completion_tokens, total_tokens, intent=None):
+    d = _d()
+    d.token_usage.insert_one({
+        "ts": now_iso(),
+        "device_hash": device_hash,
+        "ip_address": ip_address,
+        "provider": provider,
+        "model": model,
+        "prompt_tokens": int(prompt_tokens or 0),
+        "completion_tokens": int(completion_tokens or 0),
+        "total_tokens": int(total_tokens or 0),
+        "intent": intent,
+    })
+
+
+def get_token_usage_logs(limit=200):
+    d = _d()
+    cur = d.token_usage.find().sort("_id", DESCENDING).limit(limit)
+    return [_clean(r) for r in cur]
+
+
+def get_token_usage_summary():
+    """One row per device_hash: totals + request count + first/last seen +
+    which models it used. Computed with an aggregation pipeline rather than
+    pulling every row into Python — this collection can grow large over a
+    household's lifetime, and the admin tab only needs the rollup, not each
+    individual answer (get_token_usage_logs already covers drill-down)."""
+    d = _d()
+    pipeline = [
+        {"$sort": {"ts": 1}},
+        {"$group": {
+            "_id": "$device_hash",
+            "total_tokens": {"$sum": "$total_tokens"},
+            "prompt_tokens": {"$sum": "$prompt_tokens"},
+            "completion_tokens": {"$sum": "$completion_tokens"},
+            "request_count": {"$sum": 1},
+            "first_seen": {"$first": "$ts"},
+            "last_seen": {"$last": "$ts"},
+            "last_ip": {"$last": "$ip_address"},
+            "models": {"$addToSet": "$model"},
+            "providers": {"$addToSet": "$provider"},
+        }},
+        {"$sort": {"total_tokens": -1}},
+    ]
+    rows = list(d.token_usage.aggregate(pipeline))
+    return [{
+        "device_hash": r["_id"],
+        "total_tokens": r["total_tokens"],
+        "prompt_tokens": r["prompt_tokens"],
+        "completion_tokens": r["completion_tokens"],
+        "request_count": r["request_count"],
+        "first_seen": r["first_seen"],
+        "last_seen": r["last_seen"],
+        "last_ip": r.get("last_ip") or "",
+        "models": sorted(m for m in r.get("models", []) if m),
+        "providers": sorted(p for p in r.get("providers", []) if p),
+    } for r in rows]
+
+
+def get_token_usage_totals():
+    """All-time grand totals across every device — the top-line numbers for
+    the AI Usage tab's summary cards."""
+    d = _d()
+    pipeline = [{"$group": {
+        "_id": None,
+        "total_tokens": {"$sum": "$total_tokens"},
+        "prompt_tokens": {"$sum": "$prompt_tokens"},
+        "completion_tokens": {"$sum": "$completion_tokens"},
+        "request_count": {"$sum": 1},
+    }}]
+    rows = list(d.token_usage.aggregate(pipeline))
+    if not rows:
+        return {"total_tokens": 0, "prompt_tokens": 0, "completion_tokens": 0, "request_count": 0}
+    r = rows[0]
+    return {
+        "total_tokens": r["total_tokens"],
+        "prompt_tokens": r["prompt_tokens"],
+        "completion_tokens": r["completion_tokens"],
+        "request_count": r["request_count"],
+    }
 
 
 # ---------------------------------------------------------------------------
