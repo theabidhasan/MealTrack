@@ -4,12 +4,7 @@
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
 <meta name="color-scheme" content="dark light">
-<script>
-  try {
-    var t = localStorage.getItem('mt-theme');
-    if (t === 'light' || t === 'dark' || t === 'midnight') document.documentElement.setAttribute('data-theme', t);
-  } catch (e) {}
-</script>
+<script>{{ theme_script }}</script>
 <title>MealTrack — Guest View</title>
 <link rel="stylesheet" href="{{ url_for('static', filename='css/style.css') }}">
 <link rel="stylesheet" href="{{ url_for('static', filename='css/dashboard.css') }}">
