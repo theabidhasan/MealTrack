@@ -37,6 +37,27 @@ the detailed writeups):
      Mongo Atlas itself is the persistent, non-ephemeral store. This
      also means "Settings" no longer exists as an admin tab.
 
+AI assistant (this revision): a read-only "Assistant" tab answers questions
+about the ledger via OpenRouter (default model: Kimi K3) and/or Groq. The
+pipeline lives in ai_chat.py, the provider settings in ai_providers.py; the
+routes are /api/chat and /api/chat/status below. It needs OPENROUTER_API_KEY
+and/or GROQ_API_KEY — without either the app runs exactly as before and the
+tab just explains how to enable it. When both are set, each person picks the
+provider in the tab. Guest sessions are rejected (same
+least-privilege rule as every non-guest route).
+
+Token-usage ledger (this revision): every successful /api/chat answer's
+token count (prompt/completion/total, from the provider's own `usage`
+field) is written to MongoDB Atlas via db.log_token_usage, keyed by the
+same device_hash fingerprint used everywhere else in this file — never a
+name or account, since this app has none. Visibility is admin-only:
+/api/admin/token-usage (per-device summary + all-time totals) and
+/api/admin/token-usage/log (raw per-question log) both require
+require_admin=True, so a normal household session gets the same 401 it
+would from /api/admin/summary. The chat text itself is still never stored
+(see ai_chat.py's privacy note) — only how many tokens were spent, by which
+device/provider/model, and when.
+
 Bug fixes applied in this revision:
   1. Step-up expiring (5 min window) between page-load and clicking
      Edit/Delete returned a well-formed 403 that the frontend showed as
@@ -47,27 +68,69 @@ Bug fixes applied in this revision:
      handled by get_json_body() below, which always returns a dict.
 """
 
+import base64
+import hashlib
 import json
 import os
 import random
 from collections import defaultdict
 from datetime import datetime, timedelta, timezone
 from functools import wraps
+from types import SimpleNamespace
 
 from dotenv import load_dotenv
 load_dotenv()  # loads .env for local `python app.py` runs; harmless if absent
 
 from flask import Flask, request, jsonify, render_template, g
+from markupsafe import Markup
 from werkzeug.middleware.proxy_fix import ProxyFix
 from werkzeug.exceptions import HTTPException
 
 import db
 import auth
+import ai_chat
 
 app = Flask(__name__)
 app.config["MAX_CONTENT_LENGTH"] = 256 * 1024  # 256KB — this app never needs more; blocks oversized-body abuse
 db.open_pool()
 db.init_db()
+
+# The three templates (index/admin/guest) each carry one tiny inline
+# <script> in <head> that applies a saved theme before first paint — done
+# inline specifically so it runs before style.css loads and the page never
+# flashes the wrong theme. A strict CSP with a bare `script-src 'self'`
+# would silently block that inline block in every real browser (Flask's
+# test client doesn't enforce CSP at all, which is why this stayed
+# unnoticed) — the fix is not to loosen the policy to 'unsafe-inline'
+# (that would allow *any* inline script, injected or not), but to
+# allow-list this exact script's SHA-256 hash. The hash is computed here
+# from the actual template text rather than hardcoded, so it can never
+# silently drift out of sync if the script is ever edited later.
+THEME_SCRIPT = (
+    "\n"
+    "  try {\n"
+    "    var t = localStorage.getItem('mt-theme');\n"
+    "    if (t === 'light' || t === 'dark' || t === 'midnight') "
+    "document.documentElement.setAttribute('data-theme', t);\n"
+    "  } catch (e) {}\n"
+)
+THEME_SCRIPT_CSP_HASH = "sha256-" + base64.b64encode(
+    hashlib.sha256(THEME_SCRIPT.encode("utf-8")).digest()
+).decode("ascii")
+
+
+@app.context_processor
+def inject_theme_script():
+    """Makes {{ theme_script }} available to every template so the inline
+    block's source lives in exactly one place (here) instead of being
+    copy-pasted three times where it could drift from the hash above.
+    Marked safe deliberately: this is fixed, hardcoded JS the app itself
+    defines (never user input), so Jinja's autoescaping — which would
+    otherwise turn every ' into &#39; and both break the script and
+    change its hash out from under THEME_SCRIPT_CSP_HASH — must not
+    apply to it."""
+    return {"theme_script": Markup(THEME_SCRIPT)}
+
 
 # Render (like most PaaS) puts exactly one reverse proxy in front of the
 # app and sets X-Forwarded-For/-Proto/-Host correctly at that hop. Telling
@@ -85,11 +148,14 @@ def set_security_headers(resp):
     Defense-in-depth response headers. Meaningful even for a small
     household app because it's reachable over the public internet once
     deployed on Render:
-      - CSP: only same-origin scripts/styles/images run. style-src allows
-        'unsafe-inline' because the existing templates and JS use inline
-        style="" attributes for dynamically computed bar-chart widths;
-        script-src does NOT allow unsafe-inline/eval since all JS ships
-        from static files.
+      - CSP: only same-origin scripts/styles/images run, plus the one
+        inline theme-preload script allow-listed by exact hash (see
+        THEME_SCRIPT above — never 'unsafe-inline', which would allow any
+        inline script). style-src allows 'unsafe-inline' because the
+        existing templates and JS use inline style="" attributes for
+        dynamically computed bar-chart widths; script-src does not allow
+        'unsafe-eval', and the only inline script it allows is that one
+        exact, hashed block — everything else ships from static files.
       - HSTS: harmless to send even locally over plain HTTP (browsers
         only honor it on HTTPS responses) and required once on Render's
         HTTPS domain.
@@ -100,7 +166,7 @@ def set_security_headers(resp):
     """
     resp.headers["Content-Security-Policy"] = (
         "default-src 'self'; "
-        "script-src 'self'; "
+        f"script-src 'self' '{THEME_SCRIPT_CSP_HASH}'; "
         "style-src 'self' 'unsafe-inline'; "
         "img-src 'self' data:; "
         "font-src 'self'; "
@@ -151,7 +217,21 @@ def handle_uncaught_exception(err):
 # ---------------------------------------------------------------------------
 
 def get_token():
-    return request.headers.get("X-Session-Token") or request.cookies.get("mt_session")
+    """
+    Header only, never a cookie. This app authenticates purely via the
+    X-Session-Token header — the frontend keeps the token in memory +
+    sessionStorage and attaches it explicitly to every fetch() (see
+    app.js/admin.js/guest.js's apiFetch). A cookie fallback here would be
+    genuine CSRF exposure: a cookie rides along automatically with any
+    cross-site request a victim's browser makes, whereas a custom header
+    can only be set by same-origin JavaScript (the browser's CORS
+    preflight blocks a cross-origin page from attaching it). Since nothing
+    in this app ever sets a session cookie, accepting one here would only
+    ever help an attacker who found some other way to plant one — there is
+    no legitimate path that needs it, so the fallback is intentionally not
+    supported.
+    """
+    return request.headers.get("X-Session-Token")
 
 
 def get_json_body():
@@ -905,6 +985,87 @@ def reports():
 
 
 # ---------------------------------------------------------------------------
+# AI assistant — read-only Q&A over the ledger (see ai_chat.py).
+#
+# Any household or admin session may use it; guests may not (least
+# privilege, and it spends the household's OpenRouter quota). It performs
+# no writes, so it needs no step-up. Each session is capped at
+# MEALTRACK_CHAT_RATE_MAX messages per MEALTRACK_CHAT_RATE_WINDOW_MINUTES.
+# Chat text is never stored or logged — access_logs only records THAT a
+# question was asked, plus intent/period/provider/model. The browser may only
+# NAME a configured provider (ai_chat.resolve_provider); URLs, keys and model
+# ids come from the environment alone.
+# ---------------------------------------------------------------------------
+
+def _chat_ledger():
+    # Handed to ai_chat so it reuses this file's own aggregation and period
+    # logic (no drift from the Reports tab) without importing app.py back.
+    return SimpleNamespace(
+        analytics=build_ledger_analytics,
+        notifications=build_notifications,
+        period_bounds=report_period_bounds,
+    )
+
+
+@app.route("/api/chat/status")
+@require_session()
+def chat_status():
+    return jsonify({"ok": True, **ai_chat.public_status()})
+
+
+@app.route("/api/chat", methods=["POST"])
+@require_session()
+def chat():
+    data = get_json_body()
+    ctx = (auth.get_device_hash(), auth.get_client_ip(), request.headers.get("User-Agent", ""))
+
+    # Cheap validation first, so a blank message, a bad provider name or a
+    # missing config never uses up one of the session's rate-limit slots.
+    try:
+        provider = ai_chat.resolve_provider(data.get("provider"))
+        question = ai_chat.clean_question(data.get("message"))
+    except ai_chat.ChatError as err:
+        return jsonify({"ok": False, "error": err.code, "message": err.message}), err.http_status
+
+    if not ai_chat.allow_request(g.token):
+        db.log_access("ai_chat_rate_limited", *ctx)
+        return jsonify({
+            "ok": False, "error": "rate_limited",
+            "message": f"That's {ai_chat.CHAT_RATE_MAX} questions in {ai_chat.CHAT_RATE_WINDOW_MINUTES} minutes — "
+                       "please wait a little before asking more.",
+            "retry_after_minutes": ai_chat.CHAT_RATE_WINDOW_MINUTES,
+        }), 429
+
+    try:
+        result = ai_chat.answer_question(question, data.get("history"), _chat_ledger(), provider=provider)
+    except ai_chat.ChatError as err:
+        db.log_access("ai_chat_fail", *ctx, detail=f"{provider.id}: {err.code}")
+        return jsonify({"ok": False, "error": err.code, "message": err.message}), err.http_status
+
+    meta = result["meta"]
+    period = (meta.get("period") or {}).get("label") or "-"
+    db.log_access("ai_chat", *ctx, detail=f"intent={meta['intent']}; period={period}; "
+                                          f"provider={meta.get('provider') or '-'}; model={meta.get('model') or '-'}")
+
+    # Token-usage ledger — admin-only visibility (see /api/admin/token-usage*
+    # below). Only real LLM calls spend tokens; the canned smalltalk replies
+    # (llm_used=False) never call a provider, so there's nothing to log for
+    # those. Keyed by device_hash only — the session token itself (raw or
+    # hashed) is never written here.
+    if meta.get("llm_used"):
+        usage = meta.get("usage") or {}
+        device_hash, ip, _ua = ctx
+        db.log_token_usage(
+            device_hash, ip,
+            meta.get("provider"), meta.get("model"),
+            usage.get("prompt_tokens"), usage.get("completion_tokens"), usage.get("total_tokens"),
+            intent=meta.get("intent"),
+        )
+
+    return jsonify({"ok": True, **result})
+
+
+# ---------------------------------------------------------------------------
 # Admin: analytics + security logs
 # ---------------------------------------------------------------------------
 
@@ -935,6 +1096,37 @@ def admin_sessions():
     for r in rows:
         r["token"] = r["token"][:8] + "…"  # never expose full token, even to admin UI
     return jsonify({"ok": True, "sessions": rows})
+
+
+# ---------------------------------------------------------------------------
+# Admin: AI token-usage ledger
+#
+# Every successful /api/chat answer is metered (see the chat() route above)
+# and stored keyed by device_hash — the same device fingerprint used
+# throughout access_logs/audit_logs, never a name or account. This is
+# admin-only, same as every other route in this section: a normal household
+# session (is_admin=0) gets a 401 here exactly like it would on
+# /api/admin/summary, and a guest session can't even reach /api/chat in the
+# first place to generate usage. Nothing here exposes the actual questions
+# or answers — only how many tokens were spent, by which device, on which
+# provider/model, and when (see db.log_token_usage's docstring).
+# ---------------------------------------------------------------------------
+
+@app.route("/api/admin/token-usage")
+@require_session(require_admin=True)
+def admin_token_usage():
+    return jsonify({
+        "ok": True,
+        "totals": db.get_token_usage_totals(),
+        "by_device": db.get_token_usage_summary(),
+    })
+
+
+@app.route("/api/admin/token-usage/log")
+@require_session(require_admin=True)
+def admin_token_usage_log():
+    limit = safe_limit()
+    return jsonify({"ok": True, "logs": db.get_token_usage_logs(limit)})
 
 
 # ---------------------------------------------------------------------------
