@@ -4,12 +4,7 @@
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
 <meta name="color-scheme" content="dark light">
-<script>
-  try {
-    var t = localStorage.getItem('mt-theme');
-    if (t === 'light' || t === 'dark' || t === 'midnight') document.documentElement.setAttribute('data-theme', t);
-  } catch (e) {}
-</script>
+<script>{{ theme_script }}</script>
 <title>MealTrack Admin — Security &amp; Analytics</title>
 <link rel="stylesheet" href="{{ url_for('static', filename='css/style.css') }}">
 <link rel="stylesheet" href="{{ url_for('static', filename='css/dashboard.css') }}">
@@ -91,6 +86,7 @@
     <div class="tab" data-view="access">Access Log</div>
     <div class="tab" data-view="audit">Audit Log</div>
     <div class="tab" data-view="sessions">Sessions</div>
+    <div class="tab" data-view="ai-usage">AI Usage</div>
   </div>
 
   <div class="view active" id="view-overview">
@@ -230,6 +226,42 @@
         <span class="panel-note">Tokens are truncated — full tokens are never displayed, even here</span>
       </div>
       <div id="sessionList" style="padding: 8px 24px 20px;"></div>
+    </div>
+  </div>
+
+  <div class="view" id="view-ai-usage">
+    <div class="zt-banner">
+      <span class="status-dot"></span>
+      Admin-only: the AI assistant never stores questions or answers — only which device asked, on which provider/model, and how many tokens it cost.
+    </div>
+
+    <div class="admin-grid" id="tokenStatGrid"></div>
+
+    <div class="panel">
+      <div class="panel-head">
+        <h2 class="panel-title">Usage by device</h2>
+        <span class="panel-note">One row per device fingerprint — the same device_hash used in the Access Log</span>
+      </div>
+      <div style="overflow-x:auto;">
+        <table class="ledger-table">
+          <thead>
+            <tr>
+              <th>Device</th><th class="num">Requests</th><th class="num">Prompt tokens</th>
+              <th class="num">Completion tokens</th><th class="num">Total tokens</th>
+              <th>Model(s)</th><th>Last used</th>
+            </tr>
+          </thead>
+          <tbody id="tokenDeviceRows"><tr><td colspan="7" class="empty-state">Loading…</td></tr></tbody>
+        </table>
+      </div>
+    </div>
+
+    <div class="panel">
+      <div class="panel-head">
+        <h2 class="panel-title">Recent AI requests</h2>
+        <span class="panel-note">Append-only — most recent first</span>
+      </div>
+      <div id="tokenUsageLogList" style="padding: 8px 24px 20px;"></div>
     </div>
   </div>
 
