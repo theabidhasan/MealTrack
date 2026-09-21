@@ -1,17 +1,20 @@
 """
-wsgi.py — production entry point.
+wsgi.py — Production entrypoint for Gunicorn.
 
-Run with Gunicorn, e.g.:
-    gunicorn -w 4 -b 0.0.0.0:5000 wsgi:app
+Render's start command (see render.yaml) is:
+    gunicorn -w 2 -b 0.0.0.0:$PORT wsgi:app
 
-Loads .env via python-dotenv before app.py reads its required env vars,
-so `app` must be imported AFTER load_dotenv() runs.
+Gunicorn imports this module and calls the WSGI-callable named `app`.
+Keeping this as a tiny separate file (rather than pointing Gunicorn at
+app:app directly) means app.py's own `if __name__ == "__main__"` block
+can stay focused on the local dev server, and DB pool / init happen
+exactly once at import time regardless of which entrypoint loads the
+module first.
 """
 
-from dotenv import load_dotenv
-load_dotenv()
+from app import app  # noqa: F401  (Gunicorn looks up `app` in this module's namespace)
 
-from app import app  # noqa: E402  (import after load_dotenv on purpose)
+
 
 if __name__ == "__main__":
     app.run()
