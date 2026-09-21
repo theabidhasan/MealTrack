@@ -5,18 +5,19 @@
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
 <meta name="color-scheme" content="dark light">
 <script>{{ theme_script }}</script>
-<title>MealTrack — Household Ledger</title>
+<title>MealTrack Admin — Security &amp; Analytics</title>
 <link rel="stylesheet" href="{{ url_for('static', filename='css/style.css') }}">
 <link rel="stylesheet" href="{{ url_for('static', filename='css/dashboard.css') }}">
+<link rel="stylesheet" href="{{ url_for('static', filename='css/admin.css') }}">
 </head>
 <body>
 
-<!-- ===================== PIN GATE ===================== -->
+<!-- ===================== ADMIN PIN GATE ===================== -->
 <div class="gate" id="gate">
   <div class="gate-card">
-    <p class="gate-eyebrow">Restricted · Zero-Trust Entry</p>
-    <h1 class="gate-title">MealTrack</h1>
-    <p class="gate-sub">Enter the 6-digit household PIN to open the ledger. Every attempt is logged.</p>
+    <p class="gate-eyebrow" style="color:var(--rust)">Admin · Elevated Access</p>
+    <h1 class="gate-title">Security Console</h1>
+    <p class="gate-sub">Enter the 6-digit admin PIN. This is a separate credential from the household PIN, and every attempt — success or failure — is written to the immutable access log.</p>
 
     <div class="pin-dots" id="pinDots">
       <span class="pin-dot"></span><span class="pin-dot"></span><span class="pin-dot"></span>
@@ -37,23 +38,23 @@
 
     <div class="gate-footer">
       <div class="links-row">
-        <a href="/admin">Admin console →</a>
+        <a href="/">← Back to ledger</a>
         <a href="/guest">Guest view →</a>
       </div>
     </div>
   </div>
 </div>
 
-<!-- ===================== APP SHELL ===================== -->
-<div class="app" id="app">
-  <div class="topbar">
+<!-- ===================== ADMIN SHELL ===================== -->
+<div class="admin-shell" id="app">
+  <div class="topbar admin-topbar">
     <div class="brand">
       <span class="brand-icon" aria-hidden="true">
-        <svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="1.6"><path d="M6 3v7a2 2 0 0 0 2 2v9M6 3v6M6 9V3M9 3v6M18 3c-2 0-3.2 1.6-3.2 4.5S16 12 18 12v9" stroke-linecap="round" stroke-linejoin="round"/></svg>
+        <svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="1.6"><path d="M12 3 4.5 6v6c0 5 3.2 8.4 7.5 9.5 4.3-1.1 7.5-4.5 7.5-9.5V6L12 3Z" stroke-linejoin="round"/><path d="m9 12 2 2 4-4.2" stroke-linecap="round" stroke-linejoin="round"/></svg>
       </span>
       <span class="brand-text">
         <span class="brand-mark">MealTrack</span>
-        <span class="brand-tag">Household Ledger</span>
+        <span class="brand-tag">Security Console</span>
       </span>
     </div>
     <div class="session-chip">
@@ -78,144 +79,78 @@
   </div>
 
   <div class="tabs">
-    <div class="tab active" data-view="meals">Meal Points</div>
+    <div class="tab active" data-view="overview">Overview</div>
     <div class="tab" data-view="expenses">Expenses</div>
+    <div class="tab" data-view="balances">Balances</div>
     <div class="tab" data-view="reports">Reports</div>
-    <div class="tab" data-view="assistant">Assistant</div>
+    <div class="tab" data-view="access">Access Log</div>
+    <div class="tab" data-view="audit">Audit Log</div>
+    <div class="tab" data-view="sessions">Sessions</div>
+    <div class="tab" data-view="ai-usage">AI Usage</div>
   </div>
 
-  <div class="glance-strip" id="glanceStrip">
-    <div class="glance-card">
-      <span class="glance-label">This month</span>
-      <span class="glance-value" id="glanceMonthLabel">—</span>
+  <div class="view active" id="view-overview">
+    <div class="zt-banner">
+      <span class="status-dot"></span>
+      Zero-trust: every request below was re-verified server-side against a live, device-bound, admin-scoped session — not inferred from a cookie.
     </div>
-    <div class="glance-card accent-ember">
-      <span class="glance-label">Total meal points</span>
-      <span class="glance-value" id="glancePoints">—</span>
-    </div>
-    <div class="glance-card accent-rust">
-      <span class="glance-label">Total spent</span>
-      <span class="glance-value" id="glanceSpent">—</span>
-    </div>
-    <div class="glance-card">
-      <span class="glance-label">Cost per meal</span>
-      <span class="glance-value" id="glanceRate">—</span>
-    </div>
-  </div>
 
-  <!-- MEALS VIEW -->
-  <div class="view active" id="view-meals">
-    <div class="panel">
-      <div class="panel-head">
-        <h2 class="panel-title">Log a meal</h2>
-        <span class="panel-note">Date is stamped automatically</span>
+    <div class="budgets-panel" id="budgetsPanel">
+      <div class="budgets-head">
+        <h3 class="panel-title">Monthly budgets</h3>
+        <button type="button" class="btn-secondary" id="budgetAddBtn">Set a budget</button>
       </div>
-      <form class="entry-form" id="mealForm">
-        <div class="field">
-          <label for="mealName">Person</label>
-          <input type="text" id="mealName" placeholder="e.g. Rafi" required>
-        </div>
-        <div class="field">
-          <label>Points</label>
-          <div class="point-select" id="pointSelect">
-            <button type="button" class="point-btn" data-points="0">0</button>
-            <button type="button" class="point-btn" data-points="0.5">0.5</button>
-            <button type="button" class="point-btn" data-points="1">1</button>
-            <button type="button" class="point-btn" data-points="2">2</button>
-            <button type="button" class="point-btn" data-points="3">3</button>
-            <button type="button" class="point-btn" data-points="4">4</button>
-          </div>
-        </div>
-        <button type="submit" class="btn-primary">Add entry</button>
-        <p class="form-msg" id="mealMsg"></p>
-      </form>
+      <div class="budgets-list" id="budgetsList"><p class="empty-state">No budgets set.</p></div>
+    </div>
 
-      <div class="filter-bar" id="mealFilterBar">
-        <div class="filter-search">
-          <svg viewBox="0 0 20 20" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round"><circle cx="8.5" cy="8.5" r="5.5"/><path d="m17 17-4-4"/></svg>
-          <input type="text" id="mealSearch" placeholder="Search by person…" autocomplete="off">
-        </div>
-        <input type="date" id="mealFilterFrom" class="filter-date" title="From date">
-        <input type="date" id="mealFilterTo" class="filter-date" title="To date">
-        <button type="button" class="btn-ghost filter-clear" id="mealFilterClear" hidden>Clear</button>
-      </div>
+    <div class="admin-grid" id="statGrid"></div>
 
-      <div style="overflow-x:auto;">
-        <table class="ledger-table">
-          <thead>
-            <tr><th>Date</th><th>Person</th><th>Points</th><th></th></tr>
-          </thead>
-          <tbody id="mealRows">
-            <tr><td colspan="4" class="empty-state">Loading…</td></tr>
-          </tbody>
-        </table>
-      </div>
-      <div class="totals-strip" id="mealTotals"></div>
+    <div class="panel chart-panel">
+      <h2 class="panel-title">Meal points by person</h2>
+      <div class="bar-chart" id="mealChart"></div>
+    </div>
+
+    <div class="panel chart-panel">
+      <h2 class="panel-title">Expenses by buyer</h2>
+      <div class="bar-chart" id="expenseChart"></div>
+    </div>
+
+    <div class="panel chart-panel">
+      <h2 class="panel-title">Daily trend</h2>
+      <div class="trend-chart-wrap" id="trendChart"></div>
     </div>
   </div>
 
-  <!-- EXPENSES VIEW -->
   <div class="view" id="view-expenses">
     <div class="panel">
       <div class="panel-head">
-        <h2 class="panel-title">Log an expense</h2>
-        <span class="panel-note">Date is stamped automatically</span>
+        <h2 class="panel-title">Expenses by day, by buyer</h2>
+        <span class="panel-note">Each bar is one day's total; segments show who bought what that day</span>
       </div>
-      <form class="entry-form expense-form" id="expenseForm">
-        <div class="field">
-          <label for="expItem">Item</label>
-          <input type="text" id="expItem" placeholder="e.g. Rice 5kg" required>
-        </div>
-        <div class="field">
-          <label for="expAmount">Amount</label>
-          <input type="number" id="expAmount" step="0.01" min="0" placeholder="0.00" required>
-        </div>
-        <div class="field">
-          <label for="expBuyer">Bought by</label>
-          <input type="text" id="expBuyer" placeholder="e.g. Rafi" required>
-        </div>
-        <button type="submit" class="btn-primary">Add entry</button>
-        <p class="form-msg" id="expenseMsg"></p>
-      </form>
-
-      <div class="filter-bar" id="expenseFilterBar">
-        <div class="filter-search">
-          <svg viewBox="0 0 20 20" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round"><circle cx="8.5" cy="8.5" r="5.5"/><path d="m17 17-4-4"/></svg>
-          <input type="text" id="expenseSearch" placeholder="Search item or buyer…" autocomplete="off">
-        </div>
-        <input type="date" id="expenseFilterFrom" class="filter-date" title="From date">
-        <input type="date" id="expenseFilterTo" class="filter-date" title="To date">
-        <button type="button" class="btn-ghost filter-clear" id="expenseFilterClear" hidden>Clear</button>
-      </div>
-
-      <div style="overflow-x:auto;">
-        <table class="ledger-table">
-          <thead>
-            <tr><th>Date</th><th>Item</th><th class="num">Amount</th><th>Buyer</th><th></th></tr>
-          </thead>
-          <tbody id="expenseRows">
-            <tr><td colspan="5" class="empty-state">Loading…</td></tr>
-          </tbody>
-        </table>
-      </div>
-      <div class="totals-strip" id="expenseTotals"></div>
+      <div class="expense-day-chart-wrap" id="expenseDayChart"></div>
     </div>
   </div>
 
-  <!-- REPORTS VIEW -->
+  <div class="view" id="view-balances">
+    <div class="panel">
+      <div class="panel-head">
+        <h2 class="panel-title">Who owes whom</h2>
+        <span class="panel-note">Net = amount spent − (their meal points × cost-per-point)</span>
+      </div>
+      <div style="overflow-x:auto;">
+        <table class="ledger-table">
+          <thead><tr><th>Person</th><th class="num">Points</th><th class="num">Spent</th><th class="num">Owed (meals)</th><th>Net</th></tr></thead>
+          <tbody id="balanceRows"><tr><td colspan="5" class="empty-state">Loading…</td></tr></tbody>
+        </table>
+      </div>
+    </div>
+  </div>
+
   <div class="view" id="view-reports">
     <div class="panel">
       <div class="panel-head">
         <h2 class="panel-title">Reports</h2>
         <span class="panel-note">Daily, weekly &amp; monthly summaries</span>
-      </div>
-
-      <div class="budgets-panel no-print" id="budgetsPanel">
-        <div class="budgets-head">
-          <h3 class="panel-title">Monthly budgets</h3>
-          <button type="button" class="btn-secondary" id="budgetAddBtn">Set a budget</button>
-        </div>
-        <div class="budgets-list" id="budgetsList"><p class="empty-state">No budgets set.</p></div>
       </div>
 
       <div class="report-toolbar no-print">
@@ -241,91 +176,95 @@
         </div>
       </div>
 
-      <div id="reportContent"><p class="empty-state">Loading…</p></div>
-    </div>
-  </div>
+      <div class="admin-grid" id="reportStatGrid"></div>
 
-  <!-- ASSISTANT VIEW (read-only AI Q&A over the ledger; see ai_chat.py) -->
-  <div class="view" id="view-assistant">
-    <div class="panel chat-panel">
-      <div class="panel-head">
-        <h2 class="panel-title">Ledger assistant</h2>
-        <div class="chat-head-actions">
-          <span class="panel-note" id="chatModelNote">Read-only</span>
-          <select class="chat-provider" id="chatProvider" aria-label="AI provider" hidden></select>
-          <button type="button" class="btn-ghost" id="chatNew" hidden>New chat</button>
+      <div class="report-cols">
+        <div class="chart-panel">
+          <h3 class="panel-title">Meal points by person</h3>
+          <div class="bar-chart" id="reportMealChart"></div>
+        </div>
+        <div class="chart-panel">
+          <h3 class="panel-title">Expenses by buyer</h3>
+          <div class="bar-chart" id="reportExpenseChart"></div>
         </div>
       </div>
 
-      <div class="chat-setup" id="chatSetup" hidden>
-        <p class="chat-setup-title">The assistant isn't switched on yet</p>
-        <p class="chat-setup-text">Add an <code>OPENROUTER_API_KEY</code> (openrouter.ai/keys) and/or a <code>GROQ_API_KEY</code> (console.groq.com/keys) environment variable, then redeploy. If you add both, you can choose between them here. Everything else in MealTrack works without it.</p>
+      <div class="report-table-head">Balances for this period</div>
+      <div style="overflow-x:auto;">
+        <table class="ledger-table">
+          <thead><tr><th>Person</th><th class="num">Points</th><th class="num">Spent</th><th class="num">Owed (meals)</th><th>Net</th></tr></thead>
+          <tbody id="reportBalanceRows"><tr><td colspan="5" class="empty-state">Loading…</td></tr></tbody>
+        </table>
       </div>
-
-      <div class="chat-log" id="chatLog" role="log" aria-live="polite" aria-label="Conversation with the ledger assistant"></div>
-
-      <form class="chat-form" id="chatForm" autocomplete="off">
-        <textarea id="chatInput" rows="1" maxlength="600" placeholder="Ask about your ledger…" aria-label="Your question"></textarea>
-        <button type="submit" class="btn-primary chat-send" id="chatSend" aria-label="Send question">
-          <svg viewBox="0 0 20 20" width="17" height="17" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3.5 10 16.5 3.5 12 16.5l-2.2-5.3L3.5 10Z"/><path d="m9.8 11.2 3-3"/></svg>
-        </button>
-      </form>
-      <p class="chat-foot">Answers are drawn from your ledger and can still be wrong. Your question and the ledger rows it needs are sent to <span id="chatProviderName">the AI provider</span>. Chats aren't saved and clear when you lock.</p>
     </div>
   </div>
-</div>
 
-<!-- Confirm-name modal (required before any edit/delete) -->
-<div class="modal-backdrop" id="actorModal">
-  <div class="modal">
-    <h3 class="modal-title" id="actorModalTitle">Who's doing this?</h3>
-    <p class="modal-sub" id="actorModalSub">Type your name to edit or delete this entry.</p>
-    <div class="field" style="margin-bottom:4px;">
-      <label for="actorNameInput">Your name</label>
-      <input type="text" id="actorNameInput" placeholder="e.g. Rafi" autocomplete="off">
-    </div>
-    <p class="gate-error" id="actorModalError"></p>
-    <div class="modal-actions">
-      <button class="btn-secondary" id="actorCancel">Cancel</button>
-      <button class="btn-primary" id="actorConfirm">Continue</button>
+  <div class="view" id="view-access">
+    <div class="panel">
+      <div class="panel-head">
+        <h2 class="panel-title">Access &amp; visit log</h2>
+        <span class="panel-note">Every visit, PIN attempt (pass/fail), and session event — append-only</span>
+      </div>
+      <div id="accessLogList" style="padding: 8px 24px 20px;"></div>
     </div>
   </div>
-</div>
 
-<!-- Step-up PIN modal -->
-<div class="modal-backdrop" id="stepUpModal">
-  <div class="modal">
-    <h3 class="modal-title">Confirm it's you</h3>
-    <p class="modal-sub">Adding, editing, or deleting an entry needs a fresh PIN check. Enter the household PIN again.</p>
-    <div class="pin-dots" id="stepUpDots">
-      <span class="pin-dot"></span><span class="pin-dot"></span><span class="pin-dot"></span>
-      <span class="pin-dot"></span><span class="pin-dot"></span><span class="pin-dot"></span>
-    </div>
-    <p class="gate-error" id="stepUpError"></p>
-    <div class="keypad" id="stepUpKeypad">
-      <button data-key="1">1</button><button data-key="2">2</button><button data-key="3">3</button>
-      <button data-key="4">4</button><button data-key="5">5</button><button data-key="6">6</button>
-      <button data-key="7">7</button><button data-key="8">8</button><button data-key="9">9</button>
-      <button class="key-clear" data-action="clear">CLR</button>
-      <button data-key="0">0</button>
-      <button class="key-back" data-action="back">⌫</button>
-    </div>
-    <div class="modal-actions">
-      <button class="btn-secondary" id="stepUpCancel">Cancel</button>
+  <div class="view" id="view-audit">
+    <div class="panel">
+      <div class="panel-head">
+        <h2 class="panel-title">Edit &amp; delete audit log</h2>
+        <span class="panel-note">Every create, edit, and delete of meal/expense entries — append-only</span>
+      </div>
+      <div id="auditLogList" style="padding: 8px 24px 20px;"></div>
     </div>
   </div>
-</div>
 
-<!-- Edit modal -->
-<div class="modal-backdrop" id="editModal">
-  <div class="modal">
-    <h3 class="modal-title" id="editModalTitle">Edit entry</h3>
-    <div id="editModalBody"></div>
-    <div class="modal-actions">
-      <button class="btn-secondary" id="editCancel">Cancel</button>
-      <button class="btn-primary" id="editSave">Save changes</button>
+  <div class="view" id="view-sessions">
+    <div class="panel">
+      <div class="panel-head">
+        <h2 class="panel-title">Live &amp; recent sessions</h2>
+        <span class="panel-note">Tokens are truncated — full tokens are never displayed, even here</span>
+      </div>
+      <div id="sessionList" style="padding: 8px 24px 20px;"></div>
     </div>
   </div>
+
+  <div class="view" id="view-ai-usage">
+    <div class="zt-banner">
+      <span class="status-dot"></span>
+      Admin-only: the AI assistant never stores questions or answers — only which device asked, on which provider/model, and how many tokens it cost.
+    </div>
+
+    <div class="admin-grid" id="tokenStatGrid"></div>
+
+    <div class="panel">
+      <div class="panel-head">
+        <h2 class="panel-title">Usage by device</h2>
+        <span class="panel-note">One row per device fingerprint — the same device_hash used in the Access Log</span>
+      </div>
+      <div style="overflow-x:auto;">
+        <table class="ledger-table">
+          <thead>
+            <tr>
+              <th>Device</th><th class="num">Requests</th><th class="num">Prompt tokens</th>
+              <th class="num">Completion tokens</th><th class="num">Total tokens</th>
+              <th>Model(s)</th><th>Last used</th>
+            </tr>
+          </thead>
+          <tbody id="tokenDeviceRows"><tr><td colspan="7" class="empty-state">Loading…</td></tr></tbody>
+        </table>
+      </div>
+    </div>
+
+    <div class="panel">
+      <div class="panel-head">
+        <h2 class="panel-title">Recent AI requests</h2>
+        <span class="panel-note">Append-only — most recent first</span>
+      </div>
+      <div id="tokenUsageLogList" style="padding: 8px 24px 20px;"></div>
+    </div>
+  </div>
+
 </div>
 
 <!-- Budget modal -->
@@ -352,7 +291,6 @@
 <div class="toast" id="toast"></div>
 
 <script src="{{ url_for('static', filename='js/theme.js') }}"></script>
-<script src="{{ url_for('static', filename='js/app.js') }}"></script>
-<script src="{{ url_for('static', filename='js/chat.js') }}"></script>
+<script src="{{ url_for('static', filename='js/admin.js') }}"></script>
 </body>
 </html>
