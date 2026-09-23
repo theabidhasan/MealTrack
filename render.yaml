@@ -13,7 +13,8 @@
 #   3. In the Render dashboard: New -> Blueprint -> connect the repo.
 #      Render reads this file automatically.
 #   4. Render will prompt you for the env vars marked `sync: false` below
-#      (the three PINs, MONGODB_URI, and optionally OPENROUTER_API_KEY / GROQ_API_KEY) — set non-obvious PIN values,
+#      (the three PINs, MONGODB_URI, and optionally GEMINI_API_KEY /
+#      OPENROUTER_API_KEY / GROQ_API_KEY) — set non-obvious PIN values,
 #      all different lengths/digits from each other. Never accept the
 #      .env.example defaults for a public deployment.
 #   5. Deploy. Your app will be live at https://<service-name>.onrender.com.
@@ -61,7 +62,24 @@ services:
         value: "8"
       - key: MEALTRACK_RATE_LIMIT_WINDOW_MINUTES
         value: "10"
-      # ---- AI assistant (optional: without the key the Assistant tab just says it's off) ----
+      # IP-only rate-limit bucket (blocks brute-force PIN guessing that
+      # rotates the User-Agent header to dodge the device-scoped bucket
+      # above — see auth.py). Keep higher than the per-device limit so a
+      # busy shared-IP household isn't blocked by normal use.
+      - key: MEALTRACK_IP_RATE_LIMIT_MAX_ATTEMPTS
+        value: "20"
+      - key: MEALTRACK_IP_RATE_LIMIT_WINDOW_MINUTES
+        value: "10"
+      # ---- AI assistant (optional: without a key the Assistant tab just says it's off) ----
+      # Gemini is the easiest free option: a free key from aistudio.google.com/apikey,
+      # no credit card. Set any subset of the three keys below; with 2+ set, the
+      # Assistant tab shows a selector.
+      - key: GEMINI_API_KEY
+        sync: false             # create at aistudio.google.com/apikey, paste in the Render dashboard
+      - key: GEMINI_MODEL
+        value: "gemini-flash-lite-latest"    # version-less alias; always Google's current free Flash-Lite model
+      - key: GEMINI_FALLBACK_MODELS
+        value: "gemini-flash-latest"
       - key: OPENROUTER_API_KEY
         sync: false            # create at openrouter.ai/keys, paste in the Render dashboard
       - key: OPENROUTER_MODEL
@@ -69,11 +87,11 @@ services:
       - key: OPENROUTER_FALLBACK_MODELS
         value: "openrouter/free"   # OpenRouter's router over currently-free models; tried if the primary fails
       - key: GROQ_API_KEY
-        sync: false            # console.groq.com/keys (starts with gsk_). Set it and/or the OpenRouter key.
+        sync: false            # console.groq.com/keys (starts with gsk_). Set it and/or the other keys.
       - key: GROQ_MODEL
         value: "openai/gpt-oss-120b"
       - key: AI_PROVIDER
-        value: "openrouter"    # which provider answers by default when both keys are set
+        value: "gemini"        # which provider answers by default when more than one key is set
       - key: FLASK_DEBUG
         value: "0"
       - key: PYTHON_VERSION
