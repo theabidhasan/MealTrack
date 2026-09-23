@@ -1,13 +1,15 @@
 """
 ai_providers.py — which AI back-ends the ledger assistant can use.
 
-Two OpenAI-compatible providers are supported, and either or both can be
-switched on. Nothing here touches Flask or the database, so it can also be
-run as a command line helper:
+Three OpenAI-compatible providers are supported, and any subset of them can
+be switched on. Nothing here touches Flask or the database, so it can also
+be run as a command line helper:
 
     python ai_providers.py                    # which providers are configured?
     python ai_providers.py models groq        # list the model ids your key can use
     python ai_providers.py models openrouter free   # only ids containing "free"
+    python ai_providers.py models gemini free # Gemini has no ":free" suffix, but
+                                               # this still lists every id your key can use
 
 Configuration (all read from the environment / .env):
 
@@ -25,8 +27,27 @@ Configuration (all read from the environment / .env):
                GROQ_MAX_TOKENS               default 1500 (Groq's free plan limits tokens per minute)
                GROQ_BASE_URL
 
-  Choosing     AI_PROVIDER = openrouter | groq   which one the chat uses by default.
-               When both are configured the Assistant tab shows a selector, so each
+  Gemini       GEMINI_API_KEY                required to enable — create a free key at
+                                              aistudio.google.com/apikey (no credit card needed;
+                                              Google AI Studio's free tier covers the Flash /
+                                              Flash-Lite models below at no cost, with daily and
+                                              per-minute request caps).
+               GEMINI_MODEL                  default gemini-flash-lite-latest — a version-less
+                                              alias that always points at Google's current
+                                              fastest/cheapest Flash-Lite model, so this never
+                                              goes stale when Google renames or retires a model.
+               GEMINI_FALLBACK_MODELS        default gemini-flash-latest  (comma separated, "" = none;
+                                              the plain "flash" alias — a bit more capable, still free-tier)
+               GEMINI_REASONING_EFFORT       default low  (none|low|medium|high, "" = omit;
+                                              unsupported on some models — dropped automatically on HTTP 400)
+               GEMINI_MAX_TOKENS             default 2000
+               GEMINI_BASE_URL               default https://generativelanguage.googleapis.com/v1beta/openai
+                                              (Google's own OpenAI-compatible endpoint — no extra
+                                              SDK, just the same Bearer-token chat/completions call
+                                              used for OpenRouter and Groq above)
+
+  Choosing     AI_PROVIDER = openrouter | groq | gemini   which one the chat uses by default.
+               When more than one is configured the Assistant tab shows a selector, so each
                person can pick per question. The browser can only pick among the
                providers configured here — it can never supply a URL, key or model.
 """
@@ -39,7 +60,7 @@ from dataclasses import dataclass, field
 
 import requests
 
-ORDER = ("openrouter", "groq")
+ORDER = ("openrouter", "groq", "gemini")
 _EFFORTS = ("none", "minimal", "low", "medium", "high", "xhigh")
 
 
@@ -133,7 +154,21 @@ def load_providers():
         key_env="GROQ_API_KEY",
         model_env="GROQ_MODEL",
     )
-    return {"openrouter": openrouter, "groq": groq}
+    gemini = Provider(
+        id="gemini",
+        label="Gemini",
+        base_url=((env("GEMINI_BASE_URL") or "").strip() or "https://generativelanguage.googleapis.com/v1beta/openai").rstrip("/"),
+        api_key=(env("GEMINI_API_KEY") or "").strip(),
+        # Version-less aliases (Google resolves these to its current model),
+        # so this default never silently breaks when a dated model is retired.
+        model=(env("GEMINI_MODEL") or "").strip() or "gemini-flash-lite-latest",
+        fallbacks=_csv("GEMINI_FALLBACK_MODELS", "gemini-flash-latest"),
+        max_tokens=_int("GEMINI_MAX_TOKENS", 2000),
+        reasoning_effort=(env("GEMINI_REASONING_EFFORT") if env("GEMINI_REASONING_EFFORT") is not None else "low").strip().lower(),
+        key_env="GEMINI_API_KEY",
+        model_env="GEMINI_MODEL",
+    )
+    return {"openrouter": openrouter, "groq": groq, "gemini": gemini}
 
 
 def enabled_providers(providers):
@@ -152,10 +187,45 @@ def default_provider(providers):
     return live[0]
 
 
+def _list_gemini_models(provider, timeout):
+    """Gemini's OpenAI-compat /models endpoint has been unreliable (Google's
+    own forum has reports of it returning 401 even with a valid key), so this
+    walks Google's native, well-supported ListModels endpoint instead and
+    reshapes it to the same "sorted list of ids" contract as every other
+    provider. Only models that actually support chat (generateContent) are
+    returned — the native list also includes embedding/imagen/etc. models
+    that would just be noise here."""
+    ids, page_token = [], None
+    root = provider.base_url.rsplit("/openai", 1)[0]  # .../v1beta/openai -> .../v1beta
+    while True:
+        params = {"pageSize": 200}
+        if page_token:
+            params["pageToken"] = page_token
+        try:
+            r = requests.get(f"{root}/models", params=params,
+                             headers={"x-goog-api-key": provider.api_key}, timeout=timeout)
+        except requests.RequestException as exc:
+            raise RuntimeError(f"could not reach {provider.label}: {type(exc).__name__}") from exc
+        if r.status_code != 200:
+            raise RuntimeError(f"{provider.label} answered HTTP {r.status_code}: {(r.text or '')[:200]}")
+        data = r.json()
+        for m in data.get("models") or []:
+            methods = m.get("supportedGenerationMethods") or []
+            name = m.get("name") or ""
+            if "generateContent" in methods and name:
+                ids.append(name.split("/", 1)[-1])  # "models/gemini-flash-latest" -> "gemini-flash-latest"
+        page_token = data.get("nextPageToken")
+        if not page_token:
+            break
+    return sorted(set(ids))
+
+
 def list_models(provider, timeout=20):
-    """GET {base_url}/models with the provider's key. Returns sorted ids."""
+    """Sorted list of model ids the provider's key can use."""
     if not provider.api_key:
         raise RuntimeError(f"{provider.key_env} is not set")
+    if provider.id == "gemini":
+        return _list_gemini_models(provider, timeout)
     try:
         r = requests.get(f"{provider.base_url}/models",
                          headers={"Authorization": f"Bearer {provider.api_key}"}, timeout=timeout)
@@ -200,7 +270,7 @@ def _main(argv):
         star = "  <- default" if default and default.id == pid else ""
         print(f"[{state}] {p.label:<10} {extra}{star}")
     if not default:
-        print("\nNothing is configured. Set OPENROUTER_API_KEY and/or GROQ_API_KEY.")
+        print("\nNothing is configured. Set one or more of OPENROUTER_API_KEY, GROQ_API_KEY, GEMINI_API_KEY.")
     return 0
 
 
