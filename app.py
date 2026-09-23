@@ -38,12 +38,13 @@ the detailed writeups):
      also means "Settings" no longer exists as an admin tab.
 
 AI assistant (this revision): a read-only "Assistant" tab answers questions
-about the ledger via OpenRouter (default model: Kimi K3) and/or Groq. The
-pipeline lives in ai_chat.py, the provider settings in ai_providers.py; the
-routes are /api/chat and /api/chat/status below. It needs OPENROUTER_API_KEY
-and/or GROQ_API_KEY — without either the app runs exactly as before and the
-tab just explains how to enable it. When both are set, each person picks the
-provider in the tab. Guest sessions are rejected (same
+about the ledger via Gemini (Google AI Studio's free tier), OpenRouter
+(default model: Kimi K3), and/or Groq. The pipeline lives in ai_chat.py, the
+provider settings in ai_providers.py; the routes are /api/chat and
+/api/chat/status below. It needs GEMINI_API_KEY, OPENROUTER_API_KEY and/or
+GROQ_API_KEY — without any of these the app runs exactly as before and the
+tab just explains how to enable it. When more than one is set, each person
+picks the provider in the tab. Guest sessions are rejected (same
 least-privilege rule as every non-guest route).
 
 Token-usage ledger (this revision): every successful /api/chat answer's
@@ -69,8 +70,10 @@ Bug fixes applied in this revision:
 """
 
 import base64
+import gzip
 import hashlib
 import json
+import math
 import os
 import random
 from collections import defaultdict
@@ -92,6 +95,18 @@ import ai_chat
 
 app = Flask(__name__)
 app.config["MAX_CONTENT_LENGTH"] = 256 * 1024  # 256KB — this app never needs more; blocks oversized-body abuse
+# Performance fix: Flask's default here (no explicit max-age) means every
+# static CSS/JS file is fetched with a full round-trip on every single page
+# load, even when the file hasn't changed since the last visit — the browser
+# still has to ask and get a 304 back. An hour is a deliberately modest
+# cache lifetime (not e.g. a year): this app has no cache-busting / content
+# hashing in its static filenames, so a long-lived cache would mean a
+# household member could keep running yesterday's JS against today's API for
+# up to that long after a deploy. An hour caps that window to something
+# short while still meaning most of a household's day-to-day page loads for
+# a given file are served straight from the browser cache with zero network
+# round-trip at all, not just a cheap 304.
+app.config["SEND_FILE_MAX_AGE_DEFAULT"] = 3600
 db.open_pool()
 db.init_db()
 
@@ -180,6 +195,43 @@ def set_security_headers(resp):
     resp.headers["Referrer-Policy"] = "same-origin"
     resp.headers["Strict-Transport-Security"] = "max-age=63072000; includeSubDomains"
     resp.headers["Permissions-Policy"] = "geolocation=(), microphone=(), camera=()"
+    return resp
+
+
+# Performance fix: none of this app's JSON responses were ever compressed —
+# there's no CDN/reverse-proxy layer in front of it on Render's free plan
+# (see the CSP comment above for why response headers are set here at all
+# instead of at an Nginx layer), so every API response went out over the
+# wire exactly as large as jsonify() produced it. The admin summary and the
+# guest/household ledger views (every meal + every expense, plus the
+# analytics built from them) are this app's biggest responses and also the
+# most-hit routes, and typical JSON — repeated field names, similar rows —
+# compresses very well. Applied narrowly and safely: only JSON bodies
+# (every route here uses jsonify(), so mimetype is a reliable signal), only
+# when the client already says it accepts gzip, and only above a small size
+# floor, since compressing a tiny response can make it *larger* once
+# gzip's own framing overhead is counted.
+_COMPRESS_MIN_BYTES = 500
+
+
+@app.after_request
+def compress_json_response(resp):
+    if (
+        resp.mimetype != "application/json"
+        or resp.direct_passthrough
+        or resp.headers.get("Content-Encoding")
+        or "gzip" not in (request.headers.get("Accept-Encoding") or "")
+    ):
+        return resp
+    data = resp.get_data()
+    if len(data) < _COMPRESS_MIN_BYTES:
+        return resp
+    resp.set_data(gzip.compress(data, compresslevel=6))
+    resp.headers["Content-Encoding"] = "gzip"
+    resp.headers["Content-Length"] = str(len(resp.get_data()))
+    existing_vary = resp.headers.get("Vary", "")
+    if "Accept-Encoding" not in existing_vary:
+        resp.headers["Vary"] = f"{existing_vary}, Accept-Encoding".lstrip(", ")
     return resp
 
 
@@ -486,6 +538,28 @@ MAX_AMOUNT = 10_000_000  # sanity ceiling — blocks fat-finger/overflow entries
 VALID_POINTS = (0, 0.5, 1, 2, 3, 4)  # allowed meal-point values (skip/half-meal + whole meals)
 
 
+def valid_amount(value):
+    """
+    Security-review fix — NaN/Infinity injection:
+    `if amount < 0 or amount > MAX_AMOUNT: reject` looks like a correct
+    range check, but every comparison with float('nan') is False — so
+    `nan < 0` is False *and* `nan > MAX_AMOUNT` is also False, and a
+    bare range check lets NaN straight through. Python's JSON parser
+    accepts the non-standard NaN / Infinity / -Infinity tokens by
+    default (request.get_json() uses it under the hood), so a POST body
+    of {"amount": NaN} is valid input from this app's own parser's point
+    of view — and once stored, NaN poisons every downstream sum,
+    average, and percentage computed from it (permanently, since NaN
+    propagates through arithmetic and can't be filtered back out except
+    by deleting the row directly from the database).
+
+    math.isfinite() rejects NaN and both +/-Infinity directly, so this
+    is used instead of a bare range comparison everywhere a client-
+    supplied amount is validated.
+    """
+    return isinstance(value, (int, float)) and math.isfinite(value) and 0 <= value <= MAX_AMOUNT
+
+
 def valid_date_str(s):
     """Reject anything that isn't a real YYYY-MM-DD date. The old code
     accepted any client-supplied string verbatim, which could corrupt
@@ -635,8 +709,8 @@ def add_expense():
         amount = round(float(amount), 2)
     except (TypeError, ValueError):
         return jsonify({"ok": False, "error": "amount must be a number"}), 400
-    if amount < 0 or amount > MAX_AMOUNT:
-        return jsonify({"ok": False, "error": f"amount must be between 0 and {MAX_AMOUNT}"}), 400
+    if not valid_amount(amount):
+        return jsonify({"ok": False, "error": f"amount must be a finite number between 0 and {MAX_AMOUNT}"}), 400
 
     entry_date = data.get("entry_date") or datetime.now(timezone.utc).strftime("%Y-%m-%d")
     if not valid_date_str(entry_date):
@@ -669,8 +743,8 @@ def edit_expense(expense_id):
         amount = round(float(amount), 2)
     except (TypeError, ValueError):
         return jsonify({"ok": False, "error": "amount must be a number"}), 400
-    if amount < 0 or amount > MAX_AMOUNT:
-        return jsonify({"ok": False, "error": f"amount must be between 0 and {MAX_AMOUNT}"}), 400
+    if not valid_amount(amount):
+        return jsonify({"ok": False, "error": f"amount must be a finite number between 0 and {MAX_AMOUNT}"}), 400
     entry_date = data.get("entry_date") or row["entry_date"]
     if not valid_date_str(entry_date):
         return jsonify({"ok": False, "error": "entry_date must be YYYY-MM-DD"}), 400
@@ -723,8 +797,8 @@ def set_budget(person_name):
         monthly_cap = round(float(monthly_cap), 2)
     except (TypeError, ValueError):
         return jsonify({"ok": False, "error": "monthly_cap must be a number"}), 400
-    if monthly_cap < 0 or monthly_cap > MAX_AMOUNT:
-        return jsonify({"ok": False, "error": f"monthly_cap must be between 0 and {MAX_AMOUNT}"}), 400
+    if not valid_amount(monthly_cap):
+        return jsonify({"ok": False, "error": f"monthly_cap must be a finite number between 0 and {MAX_AMOUNT}"}), 400
 
     before = db.get_budget(person_name)
     db.upsert_budget(person_name, monthly_cap, db.now_iso())
@@ -851,7 +925,7 @@ def build_ledger_analytics(meals=None, expenses=None):
     }
 
 
-def build_notifications():
+def build_notifications(analytics=None):
     """Computes the current "you should know this" list: who's over (or
     close to) their monthly budget cap, and who has an unsettled balance
     with the group. Recomputed fresh on every call rather than stored,
@@ -860,10 +934,19 @@ def build_notifications():
     separate notifications collection to keep in sync with meals/expenses/
     budgets as those change.
 
-    Thresholds: a "warning" fires at 80% of cap (a nudge before the cap is
-    actually hit), "over_budget" at 100%+. Unsettled-balance notifications
-    only fire above a small deadband (1 taka) so floating-point rounding
-    on an essentially-settled account doesn't generate noise."""
+    Performance fix: this used to always call build_ledger_analytics()
+    itself with no arguments, which re-fetches and re-aggregates *every*
+    meal and expense ever entered. Callers that already have the all-time
+    analytics dict in hand (admin_summary, guest_data, the AI chat
+    retriever) can now pass it in via `analytics` so the full ledger is
+    only fetched and aggregated once per request instead of twice — the
+    balances list is what's actually needed here, and it's identical
+    either way. Callers that only have a period-filtered analytics dict
+    (e.g. /api/reports, which builds `analytics` for just the requested
+    day/week/month) must NOT pass that in, since unsettled-balance
+    notifications are meant to reflect the all-time balance regardless of
+    which period is currently being viewed — omit the argument there and
+    this still fetches the all-time ledger itself, same as before."""
     budgets = {b["person_name"]: b["monthly_cap"] for b in db.list_budgets()}
     notifications = []
 
@@ -893,7 +976,9 @@ def build_notifications():
                     "spent": round(spent, 2), "cap": cap,
                 })
 
-    for b in build_ledger_analytics()["balances"]:
+    if analytics is None:
+        analytics = build_ledger_analytics()
+    for b in analytics["balances"]:
         if b["net"] > 1:
             notifications.append({
                 "type": "unsettled_credit", "severity": "info", "person_name": b["name"],
@@ -979,6 +1064,11 @@ def reports():
         "label": label,
         "meals": meals,
         "expenses": expenses,
+        # Deliberately not passing `analytics` here: it's the period-filtered
+        # view (just this day/week/month), but unsettled-balance
+        # notifications are meant to reflect the all-time balance regardless
+        # of which period is being viewed — see build_notifications()'s
+        # docstring. This intentionally still does its own all-time fetch.
         "notifications": build_notifications(),
         **analytics,
     })
@@ -988,8 +1078,8 @@ def reports():
 # AI assistant — read-only Q&A over the ledger (see ai_chat.py).
 #
 # Any household or admin session may use it; guests may not (least
-# privilege, and it spends the household's OpenRouter quota). It performs
-# no writes, so it needs no step-up. Each session is capped at
+# privilege, and it spends the household's chosen provider's quota). It
+# performs no writes, so it needs no step-up. Each session is capped at
 # MEALTRACK_CHAT_RATE_MAX messages per MEALTRACK_CHAT_RATE_WINDOW_MINUTES.
 # Chat text is never stored or logged — access_logs only records THAT a
 # question was asked, plus intent/period/provider/model. The browser may only
@@ -1072,7 +1162,16 @@ def chat():
 @app.route("/api/admin/summary")
 @require_session(require_admin=True)
 def admin_summary():
-    return jsonify({"ok": True, "notifications": build_notifications(), **build_ledger_analytics()})
+    # Performance fix: fetch + aggregate the ledger exactly once per
+    # request. This used to call build_notifications() (which itself
+    # fetched and aggregated every meal/expense ever entered) and then
+    # build_ledger_analytics() again separately for the rest of the
+    # payload — two full collection scans + two full Python aggregations
+    # for one page load. Computing analytics once and handing it to
+    # build_notifications() gives an identical result for a fraction of
+    # the work.
+    analytics = build_ledger_analytics()
+    return jsonify({"ok": True, "notifications": build_notifications(analytics), **analytics})
 
 
 @app.route("/api/admin/access-logs")
@@ -1136,17 +1235,28 @@ def admin_token_usage_log():
 @app.route("/api/guest/data")
 @require_session(allow_guest=True)
 def guest_data():
+    # Performance fix: db.list_meals()/db.list_expenses() used to be called
+    # THREE times combined per request here — once for the raw meals/expenses
+    # lists below, once inside build_ledger_analytics(), and once more inside
+    # build_notifications()'s own internal build_ledger_analytics() call.
+    # Each call is a full, unfiltered scan of both collections. Fetching once
+    # and reusing the same rows for the raw lists, the analytics, and the
+    # notifications gives byte-for-byte the same response for a third of the
+    # database round-trips and aggregation work.
+    raw_meals = db.list_meals()
+    raw_expenses = db.list_expenses()
     meals = [
         {"id": m["id"], "person_name": m["person_name"], "points": m["points"], "entry_date": m["entry_date"]}
-        for m in db.list_meals()
+        for m in raw_meals
     ]
     expenses = [
         {"id": x["id"], "item_name": x["item_name"], "amount": x["amount"],
          "buyer_name": x["buyer_name"], "entry_date": x["entry_date"]}
-        for x in db.list_expenses()
+        for x in raw_expenses
     ]
+    analytics = build_ledger_analytics(raw_meals, raw_expenses)
     return jsonify({"ok": True, "meals": meals, "expenses": expenses,
-                     "notifications": build_notifications(), **build_ledger_analytics()})
+                     "notifications": build_notifications(analytics), **analytics})
 
 
 if __name__ == "__main__":
