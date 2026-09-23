@@ -89,6 +89,25 @@ STEP_UP_MINUTES = int(os.environ.get("MEALTRACK_STEPUP_MINUTES", "5"))  # admin/
 RATE_LIMIT_MAX_ATTEMPTS = int(os.environ.get("MEALTRACK_RATE_LIMIT_MAX_ATTEMPTS", "8"))
 RATE_LIMIT_WINDOW_MINUTES = int(os.environ.get("MEALTRACK_RATE_LIMIT_WINDOW_MINUTES", "10"))
 
+# Security-review fix — rate-limit bypass via User-Agent rotation:
+#   The device-scoped bucket above is keyed on IP + a hash of the
+#   User-Agent header. User-Agent is plain client-supplied input with no
+#   server-side validation, so a scripted attacker can send a different
+#   (even nonsensical) User-Agent on every single request. That mints a
+#   brand-new, never-before-seen bucket key each guess, so
+#   count_rate_limit_events() for that key is always 0 and the device
+#   bucket never engages — a 5- or 6-digit PIN can then be brute-forced
+#   at full network speed. The IP-only bucket below closes that gap: it
+#   is keyed on request.remote_addr alone, which (per get_client_ip()'s
+#   docstring) is resolved by ProxyFix from the real TCP peer and cannot
+#   be changed request-to-request by anything the client sends. A
+#   request is throttled if EITHER bucket is over its limit. This bucket
+#   intentionally has a higher default ceiling than the per-device one,
+#   since a busy shared-IP household (multiple real devices, one NAT'd
+#   IP) must not be locked out by normal use.
+IP_RATE_LIMIT_MAX_ATTEMPTS = int(os.environ.get("MEALTRACK_IP_RATE_LIMIT_MAX_ATTEMPTS", "20"))
+IP_RATE_LIMIT_WINDOW_MINUTES = int(os.environ.get("MEALTRACK_IP_RATE_LIMIT_WINDOW_MINUTES", "10"))
+
 
 def constant_time_eq(a, b):
     return hmac.compare_digest(a.encode(), b.encode())
@@ -129,6 +148,14 @@ def rate_limit_key():
     return f"{get_client_ip()}|{get_device_hash()}"
 
 
+def ip_rate_limit_key():
+    """IP address alone, with no device-hash component. Unlike
+    rate_limit_key() above, this cannot be reset to a fresh bucket by an
+    attacker simply sending a different User-Agent on each request — see
+    the module-level comment above IP_RATE_LIMIT_MAX_ATTEMPTS."""
+    return get_client_ip()
+
+
 def is_rate_limited(bucket, key=None):
     key = key or rate_limit_key()
     # Bug fix: this cutoff used to be built as datetime.utcnow().isoformat()
@@ -142,7 +169,17 @@ def is_rate_limited(bucket, key=None):
     # identically, so the string comparison always matches real time order.
     cutoff = db.now_iso_minus_minutes(RATE_LIMIT_WINDOW_MINUTES)
     count = db.count_rate_limit_events(bucket, key, cutoff)
-    return count >= RATE_LIMIT_MAX_ATTEMPTS
+    if count >= RATE_LIMIT_MAX_ATTEMPTS:
+        return True
+
+    # Second, independent check: the IP-only bucket. A request is
+    # throttled if EITHER bucket is over its limit — see the
+    # IP_RATE_LIMIT_MAX_ATTEMPTS comment above for why the device-scoped
+    # bucket alone isn't sufficient.
+    ip_key = ip_rate_limit_key()
+    ip_cutoff = db.now_iso_minus_minutes(IP_RATE_LIMIT_WINDOW_MINUTES)
+    ip_count = db.count_rate_limit_events(f"{bucket}_ip", ip_key, ip_cutoff)
+    return ip_count >= IP_RATE_LIMIT_MAX_ATTEMPTS
 
 
 def record_failed_attempt(bucket, key=None):
@@ -150,6 +187,10 @@ def record_failed_attempt(bucket, key=None):
     # Old rows prune themselves via the TTL index on rate_limit_events
     # (see db.init_db()) — no manual DELETE needed here any more.
     db.record_rate_limit_event(bucket, key)
+    # Recorded under a distinct bucket name (not just a distinct key) so
+    # its independent, wider window/threshold never shares counts with
+    # the device-scoped bucket above.
+    db.record_rate_limit_event(f"{bucket}_ip", ip_rate_limit_key())
 
 
 def clear_rate_limit(bucket, key=None):
@@ -157,6 +198,7 @@ def clear_rate_limit(bucket, key=None):
     leave stale failure rows counting toward a future lockout window."""
     key = key or rate_limit_key()
     db.clear_rate_limit_events(bucket, key)
+    db.clear_rate_limit_events(f"{bucket}_ip", ip_rate_limit_key())
 
 
 def create_session(is_admin=False, is_guest=False):
