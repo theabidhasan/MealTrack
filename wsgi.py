@@ -13,8 +13,3 @@ module first.
 """
 
 from app import app  # noqa: F401  (Gunicorn looks up `app` in this module's namespace)
-
-
-
-if __name__ == "__main__":
-    app.run()
