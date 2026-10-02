@@ -769,8 +769,8 @@
 
   function csvSafe(value) {
     let s = String(value == null ? '' : value);
-    if (/^[=+\-@]/.test(s)) s = "'" + s;
-    if (/[",\n]/.test(s)) s = '"' + s.replace(/"/g, '""') + '"';
+    if (/^[=+\-@\t\r]/.test(s)) s = "'" + s;
+    if (/[",\n\r]/.test(s)) s = '"' + s.replace(/"/g, '""') + '"';
     return s;
   }
 
@@ -842,9 +842,9 @@
           <div class="log-row audit-row">
             <span style="font-family:var(--font-mono);font-size:11.5px;color:var(--ink-700);">${escapeHtml(log.ts)}</span>
             <span class="event-tag ${actionClass}">${escapeHtml(log.action)}</span>
-            <span style="font-size:12px;font-weight:600;">${escapeHtml(log.entity_type)} #${log.entity_id}</span>
+            <span style="font-size:12px;font-weight:600;">${escapeHtml(log.entity_type)} #${escapeHtml(String(log.entity_id))}</span>
             <span class="diff-view">${diff}</span>
-            <span style="font-size:12px;color:var(--ink-700);text-align:right;">${escapeHtml(log.actor_name || '')}</span>
+            <span style="font-size:12px;color:var(--ink-700);text-align:right;" title="Self-reported name - not verified. Session ref: ${escapeHtml(log.session_ref || 'n/a')}">${escapeHtml(log.actor_name || '')}<span style="opacity:.6;"> (self-reported)</span></span>
           </div>
         `;
       }).join('');
