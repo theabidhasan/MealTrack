@@ -19,7 +19,7 @@ Zero-trust principles applied here:
    device fingerprint.
 5. Every verification attempt — success or failure — is logged
    immutably (see db.log_access), and repeated failures are throttled
-   (see is_rate_limited / record_failed_attempt) as a brute-force /
+   (see begin_attempt / finish_success) as a brute-force /
    anti-bot control.
 
 Security-review fix — trusted proxy / X-Forwarded-For:
@@ -47,6 +47,7 @@ Datastore note:
 
 import hashlib
 import hmac
+import ipaddress
 import os
 import secrets
 from datetime import datetime, timedelta, timezone
@@ -109,6 +110,38 @@ IP_RATE_LIMIT_MAX_ATTEMPTS = int(os.environ.get("MEALTRACK_IP_RATE_LIMIT_MAX_ATT
 IP_RATE_LIMIT_WINDOW_MINUTES = int(os.environ.get("MEALTRACK_IP_RATE_LIMIT_WINDOW_MINUTES", "10"))
 
 
+def _env_int(name, default):
+    try:
+        return int((os.environ.get(name) or "").strip() or default)
+    except ValueError:
+        return default
+
+
+# Security-review fix - distributed / IPv6-rotating brute force:
+#   Per-IP and per-device buckets can't stop an attacker who has many source
+#   addresses (a single IPv6 /64 is 2^64 of them). So PIN-checking endpoints
+#   ALSO share two GLOBAL failed-attempt budgets - one short window, one daily -
+#   that no amount of address rotation can sidestep. When a budget is spent,
+#   every PIN attempt to that endpoint (including a correct one) is refused
+#   until the window rolls over. Trade-off, deliberately accepted: someone
+#   who spends the budget can lock the household out of sign-in for up to one
+#   window. Set a value to 0 to disable that budget. The defaults are far
+#   above what real household use produces (a handful of typos a day).
+GLOBAL_RATE_LIMIT_MAX_ATTEMPTS = _env_int("MEALTRACK_GLOBAL_RATE_LIMIT_MAX_ATTEMPTS", 40)
+GLOBAL_RATE_LIMIT_WINDOW_MINUTES = _env_int("MEALTRACK_GLOBAL_RATE_LIMIT_WINDOW_MINUTES", 10)
+GLOBAL_DAILY_RATE_LIMIT_MAX_ATTEMPTS = _env_int("MEALTRACK_GLOBAL_DAILY_RATE_LIMIT_MAX_ATTEMPTS", 200)
+
+# Per-IP cap on how many sessions may be CREATED. Without it, anyone holding a
+# valid PIN can sign in over and over, and every fresh session gets a fresh
+# AI-chat quota (see ai_chat.py) - a way to burn the household's AI budget.
+SESSION_CREATE_MAX_PER_IP = _env_int("MEALTRACK_SESSION_CREATE_MAX_PER_IP", 15)
+SESSION_CREATE_WINDOW_MINUTES = _env_int("MEALTRACK_SESSION_CREATE_WINDOW_MINUTES", 10)
+
+
+class SessionCreationLimited(Exception):
+    """Raised by create_session() when this IP has opened too many sessions."""
+
+
 def constant_time_eq(a, b):
     return hmac.compare_digest(a.encode(), b.encode())
 
@@ -118,96 +151,142 @@ def get_client_ip():
     Returns the caller's IP as resolved by ProxyFix (see app.py), which
     trusts exactly one reverse-proxy hop (Render's edge) and ignores any
     additional X-Forwarded-For entries a client tries to inject. Do not
-    read the X-Forwarded-For header directly here — see module docstring.
+    read the X-Forwarded-For header directly here - see module docstring.
+    This is the exact address, used for logging. Rate limiting uses
+    client_ip_bucket() instead.
     """
     return request.remote_addr or "unknown"
+
+
+def client_ip_bucket():
+    """
+    The identity that rate limits count against.
+
+    Security-review fix - IPv6 rotation: one home connection is normally
+    delegated a whole /64 (2^64 addresses). Counting each exact IPv6 address
+    separately would hand an attacker a fresh bucket per request. IPv6
+    clients are therefore bucketed by their /64 network; IPv4-mapped IPv6
+    is unwrapped to plain IPv4; IPv4 is used as-is.
+    """
+    raw = request.remote_addr or "unknown"
+    try:
+        ip = ipaddress.ip_address(raw)
+    except ValueError:
+        return raw
+    if ip.version == 6:
+        if ip.ipv4_mapped is not None:
+            return str(ip.ipv4_mapped)
+        return str(ipaddress.ip_network((ip, 64), strict=False))
+    return str(ip)
 
 
 def get_device_hash():
     """
     Fingerprint the device from headers available pre-auth.
-    Not for identity — for anomaly logging (same PIN, new device, etc).
+    Not for identity - for anomaly logging (same PIN, new device, etc).
 
     Deliberately narrow: only User-Agent + IP. Accept and Accept-Language
     are excluded because some browsers/extensions vary them between
     requests from the SAME tab (e.g. XHR vs fetch, or a fetch() call
-    that omits the Accept header a plain navigation sends) — including
+    that omits the Accept header a plain navigation sends) - including
     them caused legitimate sessions to be rejected as "device_mismatch"
     mid-flow, which surfaced to users as a confusing false PIN failure.
+    The IP component is the rate-limit bucket (/64 for IPv6), so a device
+    that merely rotates its IPv6 privacy address keeps one fingerprint.
     """
     ua = request.headers.get("User-Agent", "")
-    ip = get_client_ip()
-    raw = f"{ua}|{ip}"
+    raw = f"{ua}|{client_ip_bucket()}"
     return hashlib.sha256(raw.encode()).hexdigest()[:16]
 
 
 def rate_limit_key():
-    """Combines IP + device hash so a shared household IP doesn't lock
+    """Combines IP bucket + device hash so a shared household IP doesn't lock
     everyone out from one member's typos, while still throttling a
     single actor hammering the endpoint."""
-    return f"{get_client_ip()}|{get_device_hash()}"
+    return f"{client_ip_bucket()}|{get_device_hash()}"
 
 
 def ip_rate_limit_key():
-    """IP address alone, with no device-hash component. Unlike
+    """IP bucket alone, with no device-hash component. Unlike
     rate_limit_key() above, this cannot be reset to a fresh bucket by an
-    attacker simply sending a different User-Agent on each request — see
-    the module-level comment above IP_RATE_LIMIT_MAX_ATTEMPTS."""
-    return get_client_ip()
+    attacker simply sending a different User-Agent on each request."""
+    return client_ip_bucket()
 
 
-def is_rate_limited(bucket, key=None):
-    key = key or rate_limit_key()
-    # Bug fix: this cutoff used to be built as datetime.utcnow().isoformat()
-    # + "Z" (microsecond precision, "Z" suffix) while db.record_rate_limit_event
-    # stores `ts` via db.now_iso() (second precision, "+00:00" suffix). Those
-    # are two differently-shaped ISO strings, and Mongo's $gt on a string
-    # field is a plain lexicographic comparison — at the exact point the two
-    # formats diverge (fractional seconds vs. the timezone suffix), a
-    # same-second event could sort the wrong way. Building the cutoff with
-    # db.now_iso()'s own formatting guarantees both sides are shaped
-    # identically, so the string comparison always matches real time order.
-    cutoff = db.now_iso_minus_minutes(RATE_LIMIT_WINDOW_MINUTES)
-    count = db.count_rate_limit_events(bucket, key, cutoff)
-    if count >= RATE_LIMIT_MAX_ATTEMPTS:
-        return True
+def begin_attempt(bucket):
+    """
+    Call BEFORE checking a PIN. Reserves one attempt in each of four budgets
+    (this device, this IP bucket, the global short window, the global daily
+    window). Returns (handle, None) when admitted, or (None, scope) when
+    refused, where scope is "device" | "ip" | "global" | "global_day".
 
-    # Second, independent check: the IP-only bucket. A request is
-    # throttled if EITHER bucket is over its limit — see the
-    # IP_RATE_LIMIT_MAX_ATTEMPTS comment above for why the device-scoped
-    # bucket alone isn't sufficient.
-    ip_key = ip_rate_limit_key()
-    ip_cutoff = db.now_iso_minus_minutes(IP_RATE_LIMIT_WINDOW_MINUTES)
-    ip_count = db.count_rate_limit_events(f"{bucket}_ip", ip_key, ip_cutoff)
-    return ip_count >= IP_RATE_LIMIT_MAX_ATTEMPTS
-
-
-def record_failed_attempt(bucket, key=None):
-    key = key or rate_limit_key()
-    # Old rows prune themselves via the TTL index on rate_limit_events
-    # (see db.init_db()) — no manual DELETE needed here any more.
-    db.record_rate_limit_event(bucket, key)
-    # Recorded under a distinct bucket name (not just a distinct key) so
-    # its independent, wider window/threshold never shares counts with
-    # the device-scoped bucket above.
-    db.record_rate_limit_event(f"{bucket}_ip", ip_rate_limit_key())
+    Because the attempt is recorded up-front (see db.reserve_rate_limit_slot),
+    concurrent requests can't overshoot a limit, and a wrong PIN needs no
+    separate "record failure" step. On a correct PIN call finish_success()
+    to give the attempt back.
+    """
+    plan = (
+        ("device", bucket, rate_limit_key(),
+         RATE_LIMIT_WINDOW_MINUTES, RATE_LIMIT_MAX_ATTEMPTS),
+        ("ip", f"{bucket}_ip", ip_rate_limit_key(),
+         IP_RATE_LIMIT_WINDOW_MINUTES, IP_RATE_LIMIT_MAX_ATTEMPTS),
+        ("global", f"{bucket}_global", "global",
+         GLOBAL_RATE_LIMIT_WINDOW_MINUTES, GLOBAL_RATE_LIMIT_MAX_ATTEMPTS),
+        ("global_day", f"{bucket}_global_day", "global",
+         24 * 60, GLOBAL_DAILY_RATE_LIMIT_MAX_ATTEMPTS),
+    )
+    handle = []
+    for scope, bucket_name, key, minutes, limit in plan:
+        if limit <= 0:
+            continue  # this budget is switched off
+        event_id = db.reserve_rate_limit_slot(
+            bucket_name, key, db.now_iso_minus_minutes(minutes), limit)
+        if event_id is None:
+            db.delete_rate_limit_events_by_id([eid for _, eid in handle])
+            return None, scope
+        handle.append((scope, event_id))
+    return handle, None
 
 
-def clear_rate_limit(bucket, key=None):
-    """Called on a successful PIN so one slow-fingered success doesn't
-    leave stale failure rows counting toward a future lockout window."""
-    key = key or rate_limit_key()
-    db.clear_rate_limit_events(bucket, key)
+def finish_success(bucket, handle):
+    """
+    Called on a correct PIN. Clears this device's and IP bucket's failures (so
+    one slow-fingered success doesn't leave stale failures counting toward a
+    lockout) and gives back the attempt held against the GLOBAL budgets - a
+    legitimate sign-in must not eat into the shared failed-attempt allowance.
+    """
+    db.clear_rate_limit_events(bucket, rate_limit_key())
     db.clear_rate_limit_events(f"{bucket}_ip", ip_rate_limit_key())
+    db.delete_rate_limit_events_by_id(
+        [eid for scope, eid in (handle or []) if scope in ("global", "global_day")])
+
+
+def hash_token(token):
+    """Session tokens are only ever stored / looked up by this hash."""
+    return hashlib.sha256(token.encode("utf-8")).hexdigest()
+
+
+def token_ref(token):
+    """Short, non-reversible session reference for the audit trail."""
+    return hash_token(token)[:12]
 
 
 def create_session(is_admin=False, is_guest=False):
+    # Per-IP cap on session creation (see SESSION_CREATE_MAX_PER_IP). A PIN
+    # holder can otherwise mint unlimited sessions, each with its own quotas.
+    if SESSION_CREATE_MAX_PER_IP > 0:
+        slot = db.reserve_rate_limit_slot(
+            "session_create", client_ip_bucket(),
+            db.now_iso_minus_minutes(SESSION_CREATE_WINDOW_MINUTES),
+            SESSION_CREATE_MAX_PER_IP)
+        if slot is None:
+            raise SessionCreationLimited()
     token = secrets.token_urlsafe(32)
     device_hash = get_device_hash()
     created = datetime.utcnow()
     expires = created + timedelta(minutes=SESSION_MINUTES)
     db.insert_session(
-        token, device_hash,
+        hash_token(token), device_hash,
         created.isoformat() + "Z", expires.isoformat() + "Z",
         is_admin, is_guest,
     )
@@ -237,9 +316,9 @@ def validate_session(token, require_admin=False, allow_guest=False):
     from a 5-digit PIN that's meant to be shared more freely — from ever
     reaching the meal/expense write routes, or even their GET routes.
     """
-    if not token:
+    if not token or not isinstance(token, str) or len(token) > 256:
         return False, "no_token"
-    row = db.get_session(token)
+    row = db.get_session(hash_token(token))
     if row is None:
         return False, "unknown_token"
     if row["revoked"]:
@@ -260,7 +339,7 @@ def validate_session(token, require_admin=False, allow_guest=False):
 
 
 def revoke_session(token):
-    db.revoke_session(token)
+    db.revoke_session(hash_token(token))
 
 
 def verify_pin(candidate):
@@ -295,13 +374,13 @@ def grant_step_up(token):
     to every worker, since they all connect to the same Atlas cluster.
     """
     expires = (datetime.utcnow() + timedelta(minutes=STEP_UP_MINUTES)).isoformat() + "Z"
-    db.set_step_up(token, expires)
+    db.set_step_up(hash_token(token), expires)
 
 
 def has_step_up(token):
-    if not token:
+    if not token or not isinstance(token, str) or len(token) > 256:
         return False
-    row = db.get_session(token)
+    row = db.get_session(hash_token(token))
     if not row or not row.get("step_up_expires_at"):
         return False
     expires_at = datetime.fromisoformat(row["step_up_expires_at"].replace("Z", ""))
