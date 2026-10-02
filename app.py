@@ -76,6 +76,9 @@ import json
 import math
 import os
 import random
+import re
+import threading
+import time
 from collections import defaultdict
 from datetime import datetime, timedelta, timezone
 from functools import wraps
@@ -188,6 +191,7 @@ def set_security_headers(resp):
         "connect-src 'self'; "
         "object-src 'none'; "
         "base-uri 'self'; "
+        "form-action 'self'; "
         "frame-ancestors 'none'"
     )
     resp.headers["X-Content-Type-Options"] = "nosniff"
@@ -195,6 +199,10 @@ def set_security_headers(resp):
     resp.headers["Referrer-Policy"] = "same-origin"
     resp.headers["Strict-Transport-Security"] = "max-age=63072000; includeSubDomains"
     resp.headers["Permissions-Policy"] = "geolocation=(), microphone=(), camera=()"
+    resp.headers["Cross-Origin-Opener-Policy"] = "same-origin"
+    if request.path.startswith("/api/"):
+        # Ledger data must never sit in a shared device's / proxy's cache.
+        resp.headers["Cache-Control"] = "no-store"
     return resp
 
 
@@ -305,7 +313,7 @@ def require_session(require_admin=False, allow_guest=False):
             token = get_token()
             ok, reason = auth.validate_session(token, require_admin=require_admin, allow_guest=allow_guest)
             if not ok:
-                db.log_access(
+                log_access_throttled(
                     "session_expired" if reason == "expired" else "session_reject",
                     auth.get_device_hash(), auth.get_client_ip(),
                     request.headers.get("User-Agent", ""), detail=reason,
@@ -347,21 +355,105 @@ def require_step_up(fn):
     return wrapper
 
 
-def rate_limited_response(bucket):
-    db.log_access("rate_limited", auth.get_device_hash(), auth.get_client_ip(),
-                   request.headers.get("User-Agent", ""), detail=bucket)
+# ---------------------------------------------------------------------------
+# Log-flood protection
+#
+# `/`, `/admin`, `/guest`, rejected-session and rate-limited responses are all
+# reachable WITHOUT a valid session, and each used to write an access_logs row.
+# Anyone could therefore grow the database until the free Atlas tier filled up
+# (after which even login fails, since sessions can't be written). Noisy,
+# unauthenticated events now go through log_access_throttled(): each distinct
+# (event, source, detail) is written at most once per `interval` seconds, and
+# each event type is capped at _LOG_GLOBAL_MAX writes per minute overall no
+# matter how many source addresses an attacker rotates through. State is
+# per-worker and in memory - deliberately: it only has to bound the damage,
+# and it costs no database round-trip. Security-relevant events (pin_fail,
+# *_success, logout, audit rows) are NOT throttled here; they are already
+# bounded by the auth rate limits.
+# ---------------------------------------------------------------------------
+_LOG_THROTTLE = {}
+_LOG_THROTTLE_MAX_KEYS = 5000
+_LOG_GLOBAL = {}          # event -> [minute_started_monotonic, writes_this_minute]
+_LOG_GLOBAL_MAX = 30
+_LOG_LOCK = threading.Lock()
+
+
+def log_access_throttled(event, device_hash, ip, ua, detail="", interval=60, source=None):
+    source = source or auth.client_ip_bucket()
+    now = time.monotonic()
+    key = (event, source, str(detail)[:60])
+    with _LOG_LOCK:
+        last = _LOG_THROTTLE.get(key)
+        if last is not None and now - last < interval:
+            return
+        window = _LOG_GLOBAL.get(event)
+        if window is None or now - window[0] >= 60:
+            window = _LOG_GLOBAL[event] = [now, 0]
+        if window[1] >= _LOG_GLOBAL_MAX:
+            return
+        window[1] += 1
+        if len(_LOG_THROTTLE) >= _LOG_THROTTLE_MAX_KEYS:
+            for k in [k for k, t in _LOG_THROTTLE.items() if now - t >= interval]:
+                del _LOG_THROTTLE[k]
+            if len(_LOG_THROTTLE) >= _LOG_THROTTLE_MAX_KEYS:
+                _LOG_THROTTLE.clear()
+        _LOG_THROTTLE[key] = now
+    db.log_access(event, device_hash, ip, ua, detail=detail)
+
+
+def rate_limited_response(bucket, scope=None):
+    detail = bucket if not scope else f"{bucket}:{scope}"
+    # Global lockouts are one incident no matter who triggers them, so they are
+    # de-duplicated across all sources instead of per source address.
+    log_access_throttled("rate_limited", auth.get_device_hash(), auth.get_client_ip(),
+                         request.headers.get("User-Agent", ""), detail=detail,
+                         source="*" if scope in ("global", "global_day") else None)
+    if scope in ("global", "global_day"):
+        message = "Sign-in is temporarily locked after repeated failed attempts. Try again in a few minutes."
+    else:
+        message = "Too many attempts. Try again in a few minutes."
     return jsonify({
         "ok": False,
         "error": "rate_limited",
-        "message": f"Too many attempts. Try again in a few minutes.",
+        "message": message,
         "retry_after_minutes": auth.RATE_LIMIT_WINDOW_MINUTES,
     }), 429
+
+
+@app.errorhandler(auth.SessionCreationLimited)
+def handle_session_creation_limited(err):
+    return rate_limited_response("session_create", "ip")
 
 
 def actor_name():
     data = get_json_body()
     name = data.get("actor_name") or request.headers.get("X-Actor-Name") or "unknown"
     return str(name).strip()[:120] or "unknown"
+
+
+def audit_log(action, entity_type, entity_id, actor, device_hash, ip,
+              before_data=None, after_data=None):
+    """db.log_audit plus a session reference the CLIENT cannot choose. The
+    `actor` name is self-reported (anyone with the PIN can type any name), so
+    the audit trail records it as unverified and pairs it with a hash of the
+    session token so admins can still tell sessions apart."""
+    token = getattr(g, "token", None)
+    db.log_audit(action, entity_type, entity_id, actor, device_hash, ip,
+                 before_data=before_data, after_data=after_data,
+                 session_ref=auth.token_ref(token) if token else None)
+
+
+def to_float(value):
+    """float() that reports EVERY unusable input as ValueError. Plain float()
+    raises OverflowError for a huge JSON integer (400 digits), which the
+    routes' `except (TypeError, ValueError)` missed -> HTTP 500. Booleans are
+    refused too (float(True) == 1.0 would silently turn `true` into 1)."""
+    if isinstance(value, bool):
+        raise ValueError("booleans are not numbers")
+    try:
+        return float(value)
+    except OverflowError as exc:
+        raise ValueError(str(exc)) from exc
 
 
 def safe_limit(default=200, maximum=1000):
@@ -389,22 +481,29 @@ def maybe_cleanup_sessions():
 
 @app.route("/")
 def index():
-    db.log_access("visit", auth.get_device_hash(), auth.get_client_ip(),
-                   request.headers.get("User-Agent", ""))
+    log_access_throttled("visit", auth.get_device_hash(), auth.get_client_ip(),
+                         request.headers.get("User-Agent", ""), interval=300)
     return render_template("index.html")
+
+
+@app.route("/healthz")
+def healthz():
+    # For Render's health check: no DB access and no access_logs row (a probe
+    # every few seconds would otherwise write thousands of rows a day).
+    return jsonify({"ok": True})
 
 
 @app.route("/admin")
 def admin_page():
-    db.log_access("visit_admin_page", auth.get_device_hash(), auth.get_client_ip(),
-                   request.headers.get("User-Agent", ""))
+    log_access_throttled("visit_admin_page", auth.get_device_hash(), auth.get_client_ip(),
+                         request.headers.get("User-Agent", ""), interval=300)
     return render_template("admin.html")
 
 
 @app.route("/guest")
 def guest_page():
-    db.log_access("visit_guest_page", auth.get_device_hash(), auth.get_client_ip(),
-                   request.headers.get("User-Agent", ""))
+    log_access_throttled("visit_guest_page", auth.get_device_hash(), auth.get_client_ip(),
+                         request.headers.get("User-Agent", ""), interval=300)
     return render_template("guest.html")
 
 
@@ -414,8 +513,9 @@ def guest_page():
 
 @app.route("/api/auth/login", methods=["POST"])
 def login():
-    if auth.is_rate_limited("login"):
-        return rate_limited_response("login")
+    handle, scope = auth.begin_attempt("login")
+    if handle is None:
+        return rate_limited_response("login", scope)
 
     data = get_json_body()
     pin = str(data.get("pin", ""))
@@ -424,13 +524,12 @@ def login():
     ua = request.headers.get("User-Agent", "")
 
     if auth.verify_pin(pin):
-        auth.clear_rate_limit("login")
+        auth.finish_success("login", handle)
         maybe_cleanup_sessions()
-        token = auth.create_session(is_admin=False)
+        token = auth.create_session(is_admin=False)  # may raise SessionCreationLimited -> 429
         db.log_access("pin_success", device_hash, ip, ua)
         return jsonify({"ok": True, "token": token, "expires_in_min": auth.SESSION_MINUTES})
     else:
-        auth.record_failed_attempt("login")
         db.log_access("pin_fail", device_hash, ip, ua, detail=f"len={len(pin)}")
         return jsonify({"ok": False, "error": "invalid_pin"}), 401
 
@@ -438,9 +537,10 @@ def login():
 @app.route("/api/auth/step-up", methods=["POST"])
 @require_session()
 def step_up():
-    """Re-verify PIN before allowing add/edit/delete — proves 'still you'."""
-    if auth.is_rate_limited("step_up"):
-        return rate_limited_response("step_up")
+    """Re-verify PIN before allowing add/edit/delete - proves 'still you'."""
+    handle, scope = auth.begin_attempt("step_up")
+    if handle is None:
+        return rate_limited_response("step_up", scope)
 
     data = get_json_body()
     pin = str(data.get("pin", ""))
@@ -449,20 +549,20 @@ def step_up():
     ua = request.headers.get("User-Agent", "")
 
     if auth.verify_pin(pin):
-        auth.clear_rate_limit("step_up")
+        auth.finish_success("step_up", handle)
         auth.grant_step_up(g.token)
         db.log_access("step_up_success", device_hash, ip, ua)
         return jsonify({"ok": True, "valid_for_min": auth.STEP_UP_MINUTES})
     else:
-        auth.record_failed_attempt("step_up")
         db.log_access("step_up_fail", device_hash, ip, ua)
         return jsonify({"ok": False, "error": "invalid_pin"}), 401
 
 
 @app.route("/api/auth/admin-login", methods=["POST"])
 def admin_login():
-    if auth.is_rate_limited("admin_login"):
-        return rate_limited_response("admin_login")
+    handle, scope = auth.begin_attempt("admin_login")
+    if handle is None:
+        return rate_limited_response("admin_login", scope)
 
     data = get_json_body()
     pin = str(data.get("pin", ""))
@@ -471,14 +571,13 @@ def admin_login():
     ua = request.headers.get("User-Agent", "")
 
     if auth.verify_admin_pin(pin):
-        auth.clear_rate_limit("admin_login")
+        auth.finish_success("admin_login", handle)
         maybe_cleanup_sessions()
-        token = auth.create_session(is_admin=True)
+        token = auth.create_session(is_admin=True)  # may raise SessionCreationLimited -> 429
         auth.grant_step_up(token)
         db.log_access("admin_pin_success", device_hash, ip, ua)
         return jsonify({"ok": True, "token": token, "expires_in_min": auth.SESSION_MINUTES})
     else:
-        auth.record_failed_attempt("admin_login")
         db.log_access("admin_pin_fail", device_hash, ip, ua)
         return jsonify({"ok": False, "error": "invalid_admin_pin"}), 401
 
@@ -487,12 +586,13 @@ def admin_login():
 def guest_login():
     """
     5-digit PIN, read-only session. Deliberately its own rate-limit
-    bucket and its own PIN — a guest link is meant to be shared more
+    bucket and its own PIN - a guest link is meant to be shared more
     casually than the household/admin PINs, so it must not be able to
     unlock anything beyond /api/guest/* no matter what.
     """
-    if auth.is_rate_limited("guest_login"):
-        return rate_limited_response("guest_login")
+    handle, scope = auth.begin_attempt("guest_login")
+    if handle is None:
+        return rate_limited_response("guest_login", scope)
 
     data = get_json_body()
     pin = str(data.get("pin", ""))
@@ -501,13 +601,12 @@ def guest_login():
     ua = request.headers.get("User-Agent", "")
 
     if auth.verify_guest_pin(pin):
-        auth.clear_rate_limit("guest_login")
+        auth.finish_success("guest_login", handle)
         maybe_cleanup_sessions()
-        token = auth.create_session(is_admin=False, is_guest=True)
+        token = auth.create_session(is_admin=False, is_guest=True)  # may raise SessionCreationLimited -> 429
         db.log_access("guest_pin_success", device_hash, ip, ua)
         return jsonify({"ok": True, "token": token, "expires_in_min": auth.SESSION_MINUTES})
     else:
-        auth.record_failed_attempt("guest_login")
         db.log_access("guest_pin_fail", device_hash, ip, ua)
         return jsonify({"ok": False, "error": "invalid_guest_pin"}), 401
 
@@ -560,18 +659,62 @@ def valid_amount(value):
     return isinstance(value, (int, float)) and math.isfinite(value) and 0 <= value <= MAX_AMOUNT
 
 
+_DATE_RE = re.compile(r"[0-9]{4}-[0-9]{2}-[0-9]{2}")
+MIN_YEAR, MAX_YEAR = 2000, 2100
+
+
 def valid_date_str(s):
-    """Reject anything that isn't a real YYYY-MM-DD date. The old code
-    accepted any client-supplied string verbatim, which could corrupt
-    the day-by-day charts (and, before parameterized queries existed
-    here, would have been an injection vector) — now enforced strictly."""
-    if not s or not isinstance(s, str):
+    """Only a real, zero-padded ASCII YYYY-MM-DD date within MIN_YEAR..MAX_YEAR.
+
+    Security-review fixes: (1) strptime alone accepts "2024-1-5" and Unicode
+    digits, and entry_date is stored verbatim then compared as a STRING in
+    range queries - a non-padded value sorts wrongly and silently drops out of
+    reports. The fullmatch on ASCII digits closes that. (2) The year bounds
+    keep report_period_bounds() from overflowing near 9999-12-31 (HTTP 500)."""
+    if not s or not isinstance(s, str) or not _DATE_RE.fullmatch(s):
         return False
     try:
-        datetime.strptime(s, "%Y-%m-%d")
-        return True
+        parsed = datetime.strptime(s, "%Y-%m-%d")
     except ValueError:
         return False
+    return MIN_YEAR <= parsed.year <= MAX_YEAR
+
+
+# ---------------------------------------------------------------------------
+# Current-month scope
+#
+# The dashboards, the meal/expense lists, the balances and the notifications
+# show ONLY the current calendar month by default, so last month's data (e.g.
+# September) no longer appears once a new month starts. Nothing is deleted:
+# older months stay in the database and are still reachable via the Reports
+# tab (monthly view) and by choosing a From/To date range in the list filters.
+# "Today" is taken in Bangladesh time (UTC+6, no DST) so the month rolls over
+# at local midnight rather than at 06:00.
+# ---------------------------------------------------------------------------
+
+LOCAL_TZ = timezone(timedelta(hours=6))
+
+
+def local_today_str():
+    return datetime.now(LOCAL_TZ).strftime("%Y-%m-%d")
+
+
+def current_month_range():
+    """(start, end) inclusive YYYY-MM-DD strings for the current local month."""
+    today = datetime.now(LOCAL_TZ).date()
+    start = today.replace(day=1)
+    next_month = (start.replace(day=28) + timedelta(days=4)).replace(day=1)
+    end = next_month - timedelta(days=1)
+    return start.isoformat(), end.isoformat()
+
+
+def public_meal(m):
+    return {"id": m["id"], "person_name": m["person_name"], "points": m["points"], "entry_date": m["entry_date"]}
+
+
+def public_expense(x):
+    return {"id": x["id"], "item_name": x["item_name"], "amount": x["amount"],
+            "buyer_name": x["buyer_name"], "entry_date": x["entry_date"]}
 
 
 # ---------------------------------------------------------------------------
@@ -589,8 +732,9 @@ def list_meals():
         return jsonify({"ok": False, "error": "start_date must be YYYY-MM-DD"}), 400
     if end_date and not valid_date_str(end_date):
         return jsonify({"ok": False, "error": "end_date must be YYYY-MM-DD"}), 400
-    if not (q or person or start_date or end_date):
-        return jsonify({"ok": True, "meals": db.list_meals()})
+    if not (start_date or end_date):
+        # No explicit date range -> current month only (see "Current-month scope").
+        start_date, end_date = current_month_range()
     return jsonify({"ok": True, "meals": db.search_meals(q, person, start_date, end_date)})
 
 
@@ -605,7 +749,7 @@ def add_meal():
     if not name:
         return jsonify({"ok": False, "error": "person_name required"}), 400
     try:
-        points = float(points)
+        points = to_float(points)
     except (TypeError, ValueError):
         return jsonify({"ok": False, "error": "points must be a number"}), 400
     if points not in VALID_POINTS:
@@ -613,14 +757,14 @@ def add_meal():
     if points == int(points):
         points = int(points)  # store whole numbers as int, not 1.0/2.0 etc.
 
-    entry_date = data.get("entry_date") or datetime.now(timezone.utc).strftime("%Y-%m-%d")
+    entry_date = data.get("entry_date") or local_today_str()
     if not valid_date_str(entry_date):
         return jsonify({"ok": False, "error": "entry_date must be YYYY-MM-DD"}), 400
 
     new_id = db.insert_meal(name, points, entry_date, db.now_iso())
 
     after = {"id": new_id, "person_name": name, "points": points, "entry_date": entry_date}
-    db.log_audit("create", "meal", new_id, actor_name(), auth.get_device_hash(),
+    audit_log("create", "meal", new_id, actor_name(), auth.get_device_hash(),
                  auth.get_client_ip(), before_data=None, after_data=json.dumps(after))
     return jsonify({"ok": True, "meal": after})
 
@@ -640,7 +784,7 @@ def edit_meal(meal_id):
         return jsonify({"ok": False, "error": "person_name required"}), 400
     points = data.get("points", row["points"])
     try:
-        points = float(points)
+        points = to_float(points)
     except (TypeError, ValueError):
         return jsonify({"ok": False, "error": "points must be a number"}), 400
     if points not in VALID_POINTS:
@@ -654,7 +798,7 @@ def edit_meal(meal_id):
     db.update_meal(meal_id, name, points, entry_date, db.now_iso())
 
     after = {"id": meal_id, "person_name": name, "points": points, "entry_date": entry_date}
-    db.log_audit("update", "meal", meal_id, actor_name(), auth.get_device_hash(),
+    audit_log("update", "meal", meal_id, actor_name(), auth.get_device_hash(),
                  auth.get_client_ip(), before_data=json.dumps(before), after_data=json.dumps(after))
     return jsonify({"ok": True, "meal": after})
 
@@ -669,7 +813,7 @@ def delete_meal(meal_id):
 
     db.soft_delete_meal(meal_id, db.now_iso())
 
-    db.log_audit("delete", "meal", meal_id, actor_name(), auth.get_device_hash(),
+    audit_log("delete", "meal", meal_id, actor_name(), auth.get_device_hash(),
                  auth.get_client_ip(), before_data=json.dumps(row), after_data=None)
     return jsonify({"ok": True})
 
@@ -689,8 +833,9 @@ def list_expenses():
         return jsonify({"ok": False, "error": "start_date must be YYYY-MM-DD"}), 400
     if end_date and not valid_date_str(end_date):
         return jsonify({"ok": False, "error": "end_date must be YYYY-MM-DD"}), 400
-    if not (q or person or start_date or end_date):
-        return jsonify({"ok": True, "expenses": db.list_expenses()})
+    if not (start_date or end_date):
+        # No explicit date range -> current month only (see "Current-month scope").
+        start_date, end_date = current_month_range()
     return jsonify({"ok": True, "expenses": db.search_expenses(q, person, start_date, end_date)})
 
 
@@ -706,20 +851,20 @@ def add_expense():
     if not item_name or not buyer_name:
         return jsonify({"ok": False, "error": "item_name and buyer_name required"}), 400
     try:
-        amount = round(float(amount), 2)
+        amount = round(to_float(amount), 2)
     except (TypeError, ValueError):
         return jsonify({"ok": False, "error": "amount must be a number"}), 400
     if not valid_amount(amount):
         return jsonify({"ok": False, "error": f"amount must be a finite number between 0 and {MAX_AMOUNT}"}), 400
 
-    entry_date = data.get("entry_date") or datetime.now(timezone.utc).strftime("%Y-%m-%d")
+    entry_date = data.get("entry_date") or local_today_str()
     if not valid_date_str(entry_date):
         return jsonify({"ok": False, "error": "entry_date must be YYYY-MM-DD"}), 400
 
     new_id = db.insert_expense(item_name, amount, buyer_name, entry_date, db.now_iso())
 
     after = {"id": new_id, "item_name": item_name, "amount": amount, "buyer_name": buyer_name, "entry_date": entry_date}
-    db.log_audit("create", "expense", new_id, actor_name(), auth.get_device_hash(),
+    audit_log("create", "expense", new_id, actor_name(), auth.get_device_hash(),
                  auth.get_client_ip(), before_data=None, after_data=json.dumps(after))
     return jsonify({"ok": True, "expense": after})
 
@@ -740,7 +885,7 @@ def edit_expense(expense_id):
         return jsonify({"ok": False, "error": "item_name and buyer_name required"}), 400
     amount = data.get("amount", row["amount"])
     try:
-        amount = round(float(amount), 2)
+        amount = round(to_float(amount), 2)
     except (TypeError, ValueError):
         return jsonify({"ok": False, "error": "amount must be a number"}), 400
     if not valid_amount(amount):
@@ -752,7 +897,7 @@ def edit_expense(expense_id):
     db.update_expense(expense_id, item_name, amount, buyer_name, entry_date, db.now_iso())
 
     after = {"id": expense_id, "item_name": item_name, "amount": amount, "buyer_name": buyer_name, "entry_date": entry_date}
-    db.log_audit("update", "expense", expense_id, actor_name(), auth.get_device_hash(),
+    audit_log("update", "expense", expense_id, actor_name(), auth.get_device_hash(),
                  auth.get_client_ip(), before_data=json.dumps(before), after_data=json.dumps(after))
     return jsonify({"ok": True, "expense": after})
 
@@ -767,7 +912,7 @@ def delete_expense(expense_id):
 
     db.soft_delete_expense(expense_id, db.now_iso())
 
-    db.log_audit("delete", "expense", expense_id, actor_name(), auth.get_device_hash(),
+    audit_log("delete", "expense", expense_id, actor_name(), auth.get_device_hash(),
                  auth.get_client_ip(), before_data=json.dumps(row), after_data=None)
     return jsonify({"ok": True})
 
@@ -794,7 +939,7 @@ def set_budget(person_name):
     data = get_json_body()
     monthly_cap = data.get("monthly_cap")
     try:
-        monthly_cap = round(float(monthly_cap), 2)
+        monthly_cap = round(to_float(monthly_cap), 2)
     except (TypeError, ValueError):
         return jsonify({"ok": False, "error": "monthly_cap must be a number"}), 400
     if not valid_amount(monthly_cap):
@@ -803,7 +948,7 @@ def set_budget(person_name):
     before = db.get_budget(person_name)
     db.upsert_budget(person_name, monthly_cap, db.now_iso())
     after = {"person_name": person_name, "monthly_cap": monthly_cap}
-    db.log_audit("update", "budget", person_name, actor_name(), auth.get_device_hash(),
+    audit_log("update", "budget", person_name, actor_name(), auth.get_device_hash(),
                  auth.get_client_ip(), before_data=json.dumps(before) if before else None,
                  after_data=json.dumps(after))
     return jsonify({"ok": True, "budget": after})
@@ -818,7 +963,7 @@ def remove_budget(person_name):
     if before is None:
         return jsonify({"ok": False, "error": "not_found"}), 404
     db.delete_budget(person_name)
-    db.log_audit("delete", "budget", person_name, actor_name(), auth.get_device_hash(),
+    audit_log("delete", "budget", person_name, actor_name(), auth.get_device_hash(),
                  auth.get_client_ip(), before_data=json.dumps(before), after_data=None)
     return jsonify({"ok": True})
 
@@ -837,14 +982,16 @@ def remove_budget(person_name):
 
 def build_ledger_analytics(meals=None, expenses=None):
     """Aggregates a set of meals/expenses into every breakdown the
-    dashboards need. Defaults to the full, all-time ledger (used by
+    dashboards need. Defaults to the CURRENT MONTH's ledger (used by
     /api/admin/summary and /api/guest/data); the reports feature below
     passes in a date-filtered subset instead so the same aggregation logic
     powers both "all time" and "this week/month/day" views without drift."""
-    if meals is None:
-        meals = db.list_meals()
-    if expenses is None:
-        expenses = db.list_expenses()
+    if meals is None or expenses is None:
+        month_start, month_end = current_month_range()
+        if meals is None:
+            meals = db.list_meals_in_range(month_start, month_end)
+        if expenses is None:
+            expenses = db.list_expenses_in_range(month_start, month_end)
 
     meal_points = defaultdict(int)
     meal_count = defaultdict(int)
@@ -944,14 +1091,15 @@ def build_notifications(analytics=None):
     either way. Callers that only have a period-filtered analytics dict
     (e.g. /api/reports, which builds `analytics` for just the requested
     day/week/month) must NOT pass that in, since unsettled-balance
-    notifications are meant to reflect the all-time balance regardless of
-    which period is currently being viewed — omit the argument there and
-    this still fetches the all-time ledger itself, same as before."""
+    notifications are meant to reflect the current month's balance
+    regardless of which period is currently being viewed — omit the
+    argument there and this fetches the current month's ledger itself.
+    (Balances start fresh each month; older months are not carried in.)"""
     budgets = {b["person_name"]: b["monthly_cap"] for b in db.list_budgets()}
     notifications = []
 
     if budgets:
-        today = datetime.now(timezone.utc).strftime("%Y-%m-%d")
+        today = local_today_str()
         month_start, month_end, month_label = report_period_bounds("monthly", today)
         month_expenses = db.list_expenses_in_range(month_start, month_end)
         month_spent = defaultdict(float)
@@ -1046,7 +1194,7 @@ def reports():
     if period not in VALID_REPORT_PERIODS:
         return jsonify({"ok": False, "error": "period must be daily, weekly, or monthly"}), 400
 
-    anchor_date = request.args.get("date") or datetime.now(timezone.utc).strftime("%Y-%m-%d")
+    anchor_date = request.args.get("date") or local_today_str()
     if not valid_date_str(anchor_date):
         return jsonify({"ok": False, "error": "date must be YYYY-MM-DD"}), 400
 
@@ -1062,13 +1210,14 @@ def reports():
         "start_date": start_date,
         "end_date": end_date,
         "label": label,
-        "meals": meals,
-        "expenses": expenses,
+        # Same field set as /api/guest/data - no created_at/updated_at/deleted.
+        "meals": [public_meal(m) for m in meals],
+        "expenses": [public_expense(x) for x in expenses],
         # Deliberately not passing `analytics` here: it's the period-filtered
         # view (just this day/week/month), but unsettled-balance
-        # notifications are meant to reflect the all-time balance regardless
-        # of which period is being viewed — see build_notifications()'s
-        # docstring. This intentionally still does its own all-time fetch.
+        # notifications are meant to reflect the current month's balance
+        # regardless of which period is being viewed — see
+        # build_notifications()'s docstring.
         "notifications": build_notifications(),
         **analytics,
     })
@@ -1117,12 +1266,18 @@ def chat():
     except ai_chat.ChatError as err:
         return jsonify({"ok": False, "error": err.code, "message": err.message}), err.http_status
 
-    if not ai_chat.allow_request(g.token):
-        db.log_access("ai_chat_rate_limited", *ctx)
+    scope = ai_chat.reserve_chat_slot(g.token)
+    if scope:
+        log_access_throttled("ai_chat_rate_limited", *ctx, detail=scope,
+                             source="*" if scope == "global" else None)
+        if scope == "global":
+            message = ("The household's shared AI question limit has been reached. "
+                       "Please wait a few minutes before asking more.")
+        else:
+            message = (f"That's {ai_chat.CHAT_RATE_MAX} questions in {ai_chat.CHAT_RATE_WINDOW_MINUTES} minutes - "
+                       "please wait a little before asking more.")
         return jsonify({
-            "ok": False, "error": "rate_limited",
-            "message": f"That's {ai_chat.CHAT_RATE_MAX} questions in {ai_chat.CHAT_RATE_WINDOW_MINUTES} minutes — "
-                       "please wait a little before asking more.",
+            "ok": False, "error": "rate_limited", "message": message,
             "retry_after_minutes": ai_chat.CHAT_RATE_WINDOW_MINUTES,
         }), 429
 
@@ -1193,7 +1348,8 @@ def admin_audit_logs():
 def admin_sessions():
     rows = db.list_recent_sessions(limit=100)
     for r in rows:
-        r["token"] = r["token"][:8] + "…"  # never expose full token, even to admin UI
+        # Only a prefix of the stored HASH is ever shown (the raw token isn't stored).
+        r["token"] = (r.pop("token_hash", "") or "")[:8] + "…"
     return jsonify({"ok": True, "sessions": rows})
 
 
@@ -1243,17 +1399,11 @@ def guest_data():
     # and reusing the same rows for the raw lists, the analytics, and the
     # notifications gives byte-for-byte the same response for a third of the
     # database round-trips and aggregation work.
-    raw_meals = db.list_meals()
-    raw_expenses = db.list_expenses()
-    meals = [
-        {"id": m["id"], "person_name": m["person_name"], "points": m["points"], "entry_date": m["entry_date"]}
-        for m in raw_meals
-    ]
-    expenses = [
-        {"id": x["id"], "item_name": x["item_name"], "amount": x["amount"],
-         "buyer_name": x["buyer_name"], "entry_date": x["entry_date"]}
-        for x in raw_expenses
-    ]
+    month_start, month_end = current_month_range()
+    raw_meals = db.list_meals_in_range(month_start, month_end)
+    raw_expenses = db.list_expenses_in_range(month_start, month_end)
+    meals = [public_meal(m) for m in raw_meals]
+    expenses = [public_expense(x) for x in raw_expenses]
     analytics = build_ledger_analytics(raw_meals, raw_expenses)
     return jsonify({"ok": True, "meals": meals, "expenses": expenses,
                      "notifications": build_notifications(analytics), **analytics})
@@ -1262,4 +1412,6 @@ def guest_data():
 if __name__ == "__main__":
     debug = os.environ.get("FLASK_DEBUG", "0") == "1"
     port = int(os.environ.get("PORT", 5000))
-    app.run(host="0.0.0.0", port=port, debug=debug)
+    # The Werkzeug debugger allows arbitrary code execution: with FLASK_DEBUG=1
+    # bind to loopback only so it can never be reached from the network.
+    app.run(host="127.0.0.1" if debug else "0.0.0.0", port=port, debug=debug)
