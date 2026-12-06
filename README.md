@@ -1,4 +1,4 @@
-# MealTrack — Household Ledger with Zero-Trust Access
+# MealTrack & AI Chat — Household Ledger with Zero-Trust Access
 
 A small self-hosted app for two things:
 
